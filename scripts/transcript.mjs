@@ -98,11 +98,16 @@ function toPosix(p) {
   return String(p || '').replace(/\\/g, '/');
 }
 
+function isAnyAbsolute(p) {
+  return /^([A-Za-z]:[\\/]|\/)/.test(p);
+}
+
 export function displayPath(filePath, workspaceRoot) {
   if (typeof filePath !== 'string' || !filePath.trim()) return null;
   const clean = filePath.trim();
   if (!workspaceRoot) return clean;
-  const normRoot = toPosix(path.resolve(workspaceRoot)).replace(/\/+$/, '');
+  const rootStr = isAnyAbsolute(workspaceRoot) ? workspaceRoot : path.resolve(workspaceRoot);
+  const normRoot = toPosix(rootStr).replace(/\/+$/, '');
   const normFile = toPosix(clean);
   if (normFile.toLowerCase().startsWith(`${normRoot.toLowerCase()}/`)) {
     return normFile.slice(normRoot.length + 1);
