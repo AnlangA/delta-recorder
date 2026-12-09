@@ -34,8 +34,12 @@ import {
   buildUserMessageUpdate,
   cleanToolResultContent,
   deriveThreadTitle,
+  detectSubagentFromSteps,
+  extractUploadedImagePaths,
   extractUserRequest,
   hashText,
+  loadImageContentBlock,
+  readAntigravityTitle,
   readTranscriptStepByIndex,
   readTranscriptSteps,
 } from './transcript.mjs';
@@ -78,12 +82,45 @@ function ensureBinding(deltaBin, state, config, payload, dataDir, env) {
 
   const organization = resolveTargetOrganization(deltaBin, config, env);
   const visibility = env?.DELTA_VISIBILITY?.trim() || config.visibility || 'private';
-  const created = createOrReuseThread(deltaBin, {
+
+  // Detect whether this conversation is a subagent child of an already-recorded parent thread.
+  let parentThreadId = null;
+  let childName = null;
+  const txPath = payload.transcriptPath || state.transcriptPath;
+  if (txPath) {
+    const { steps: initialSteps } = readTranscriptSteps(txPath, -1);
+    const subInfo = detectSubagentFromSteps(initialSteps);
+    if (subInfo) {
+      state.isSubagent = true;
+      state.parentConversationId = subInfo.parentConversationId;
+      childName = subInfo.taskTitle;
+      const parentState = loadSessionState(dataDir, subInfo.parentConversationId);
+      if (parentState?.threadId) {
+        parentThreadId = parentState.threadId;
+      }
+    }
+  }
+
+  let created = createOrReuseThread(deltaBin, {
     source: config.source,
     externalId: state.conversationId,
     organization: organization || undefined,
     visibility: organization ? visibility : undefined,
+    parentThreadId: parentThreadId || undefined,
+    childName: childName || undefined,
+    sharedWorktrees: Boolean(parentThreadId),
   });
+  // If attaching as a child thread failed (e.g. parent not synced yet), fall back cleanly to a standalone thread.
+  if (!created.ok && parentThreadId) {
+    appendLog(dataDir, 'WARN', `Child thread create under ${parentThreadId} failed (${created.error}); falling back to standalone thread`);
+    parentThreadId = null;
+    created = createOrReuseThread(deltaBin, {
+      source: config.source,
+      externalId: state.conversationId,
+      organization: organization || undefined,
+      visibility: organization ? visibility : undefined,
+    });
+  }
   if (!created.ok) {
     state.lastError = `delta thread create failed: ${created.error}`;
     appendLog(dataDir, 'ERROR', state.lastError);
@@ -112,7 +149,7 @@ function ensureBinding(deltaBin, state, config, payload, dataDir, env) {
   appendLog(
     dataDir,
     'INFO',
-    `Bound conversation ${state.conversationId} -> thread ${state.threadId} (org=${organization || 'none'}, visibility=${visibility}, nextSequence=${state.nextSequence})`,
+    `Bound conversation ${state.conversationId} -> thread ${state.threadId} (parent=${parentThreadId || 'none'}, org=${organization || 'none'}, visibility=${visibility}, nextSequence=${state.nextSequence})`,
   );
   return true;
 }
@@ -252,17 +289,50 @@ function flushPending(deltaBin, state, config, pending, dataDir) {
 }
 
 /**
+ * Synchronize Antigravity's real conversation title (from `annotations/<id>.pbtxt`) into Delta.
+ * Automatically upgrades a temporary prompt-derived title as soon as Antigravity generates or renames it.
+ */
+function syncAntigravityTitle(state, payload, pending, env) {
+  const realTitle = readAntigravityTitle(state.conversationId, {
+    transcriptPath: payload.transcriptPath || state.transcriptPath,
+    artifactDirectoryPath: payload.artifactDirectoryPath,
+    env,
+  });
+  if (realTitle && realTitle !== state.title) {
+    enqueue(state, pending, buildTitleUpdate(realTitle), { turnSequence: null });
+    state.title = realTitle;
+    state.titleSet = true;
+    state.titleSource = 'annotation';
+    return true;
+  }
+  return false;
+}
+
+function setFallbackTitleIfUnset(state, pending, candidateText, source = 'prompt') {
+  if (state.titleSet && state.title && !PLACEHOLDER_TITLES.has(state.title)) return;
+  const title = source === 'subagent'
+    ? candidateText
+    : deriveThreadTitle(candidateText);
+  if (!title) return;
+  enqueue(state, pending, buildTitleUpdate(title), { turnSequence: null });
+  state.title = title;
+  state.titleSet = true;
+  state.titleSource = source;
+}
+
+/**
  * Incrementally convert new Antigravity transcript.jsonl steps into Delta schema-1 records.
- * Optionally stops before `maxStepExclusive` (used by PostToolUse to flush prior thinking/text first).
+ * Returns `{ recordedUserInputs }` so PreInvocation avoids duplicating messages already present in transcript.
  */
 export function syncTranscriptSteps(state, config, payload, pending, { maxStepExclusive = Infinity } = {}) {
   const transcriptPath = payload.transcriptPath || state.transcriptPath;
-  if (!transcriptPath) return;
+  if (!transcriptPath) return { recordedUserInputs: 0 };
 
   const { steps } = readTranscriptSteps(transcriptPath, state.lastTranscriptStep);
-  if (steps.length === 0) return;
+  if (steps.length === 0) return { recordedUserInputs: 0 };
 
   const workspaceRoot = primaryWorkspaceRoot(payload, state);
+  let recordedUserInputs = 0;
 
   // Track planner tool calls emitted from transcript so following GENERIC steps pair with them.
   const transcriptToolQueue = [];
@@ -273,27 +343,52 @@ export function syncTranscriptSteps(state, config, payload, pending, { maxStepEx
 
     if (step.type === 'USER_INPUT') {
       const clean = extractUserRequest(step.content || '');
-      const promptHash = hashText(clean);
+      const imagePaths = config.recordImages !== false ? extractUploadedImagePaths(step.content || '') : [];
+      const imageBlocks = imagePaths.map((p) => loadImageContentBlock(p)).filter(Boolean);
+      const fingerprint = hashText(`${clean}\n${imagePaths.join('\n')}`);
       const alreadyRecorded = state.recordedUserSteps.includes(idx) ||
-        (state.lastUserPromptHash && state.lastUserPromptHash === promptHash);
+        (imageBlocks.length === 0 && state.lastUserPromptHash && state.lastUserPromptHash === hashText(clean));
 
-      if (clean && !alreadyRecorded) {
+      if ((clean || imageBlocks.length > 0) && !alreadyRecorded) {
         closeActiveTurn(state, pending);
         ensureActiveTurn(state, pending);
-        if (!state.titleSet) {
-          const title = deriveThreadTitle(clean);
-          if (title) {
-            enqueue(state, pending, buildTitleUpdate(title), { turnSequence: null });
-            state.title = title;
-            state.titleSet = true;
-          }
+        if (clean) {
+          setFallbackTitleIfUnset(state, pending, clean, 'prompt');
+        } else if (imageBlocks.length > 0) {
+          setFallbackTitleIfUnset(state, pending, 'Uploaded image conversation', 'prompt');
         }
-        enqueue(state, pending, buildUserMessageUpdate(`ag:${state.conversationId}:user:${idx}`, clean));
+        const update = buildUserMessageUpdate(`ag:${state.conversationId}:user:${idx}`, clean, imageBlocks);
+        if (update) {
+          enqueue(state, pending, update);
+          recordedUserInputs += 1;
+        }
         state.recordedUserSteps.push(idx);
+        state.lastRecordedUserHash = fingerprint;
       } else if (alreadyRecorded && !state.recordedUserSteps.includes(idx)) {
         state.recordedUserSteps.push(idx);
+        recordedUserInputs += 1;
       }
       state.lastUserPromptHash = null;
+      state.lastTranscriptStep = idx;
+      continue;
+    }
+
+    if (step.type === 'SYSTEM_MESSAGE' && idx === 0) {
+      const subInfo = detectSubagentFromSteps([step]);
+      if (subInfo) {
+        state.isSubagent = true;
+        state.parentConversationId = subInfo.parentConversationId;
+        closeActiveTurn(state, pending);
+        ensureActiveTurn(state, pending);
+        setFallbackTitleIfUnset(state, pending, subInfo.taskTitle, 'subagent');
+        if (subInfo.taskText) {
+          const update = buildUserMessageUpdate(`ag:${state.conversationId}:subagent:0`, subInfo.taskText);
+          if (update) {
+            enqueue(state, pending, update);
+            recordedUserInputs += 1;
+          }
+        }
+      }
       state.lastTranscriptStep = idx;
       continue;
     }
@@ -433,6 +528,8 @@ export function syncTranscriptSteps(state, config, payload, pending, { maxStepEx
     // SYSTEM_MESSAGE or other internal steps advance cursor without polluting Delta transcript.
     state.lastTranscriptStep = idx;
   }
+
+  return { recordedUserInputs };
 }
 
 /**
@@ -501,38 +598,51 @@ export function handleHookEvent(payload, { env = process.env, fallbackEventName,
     activeTurnSequence: state.activeTurnSequence,
     titleSet: state.titleSet,
     title: state.title,
+    titleSource: state.titleSource,
     lastTranscriptStep: state.lastTranscriptStep,
     recordedToolCalls: state.recordedToolCalls,
     recordedUserSteps: state.recordedUserSteps,
     lastUserPromptHash: state.lastUserPromptHash,
+    lastRecordedUserHash: state.lastRecordedUserHash,
   });
 
   const pending = [];
 
   if (eventName === 'SessionStart') {
-    // Backfill if transcript already has content (e.g., resumed session).
+    syncAntigravityTitle(state, payload, pending, env);
     syncTranscriptSteps(state, config, payload, pending);
   } else if (eventName === 'PreInvocation') {
-    // Sync any completed steps from prior turns before opening the new turn.
-    syncTranscriptSteps(state, config, payload, pending);
-    closeActiveTurn(state, pending);
-    ensureActiveTurn(state, pending);
+    // Always sync transcript first: Antigravity writes USER_INPUT (including uploaded images) before PreInvocation.
+    const { recordedUserInputs } = syncTranscriptSteps(state, config, payload, pending);
+    syncAntigravityTitle(state, payload, pending, env);
 
-    const userText = extractUserRequest(payload.lastUserInput || '');
-    if (userText) {
-      if (!state.titleSet) {
-        const title = deriveThreadTitle(userText);
-        if (title) {
-          enqueue(state, pending, buildTitleUpdate(title), { turnSequence: null });
-          state.title = title;
-          state.titleSet = true;
+    if (recordedUserInputs === 0) {
+      const userText = extractUserRequest(payload.lastUserInput || '');
+      const promptHash = userText ? hashText(userText) : null;
+      const textOnlyHash = userText ? hashText(`${userText}\n`) : null;
+      const isDuplicate = !userText ||
+        promptHash === state.lastUserPromptHash ||
+        textOnlyHash === state.lastRecordedUserHash;
+
+      if (!isDuplicate) {
+        closeActiveTurn(state, pending);
+        ensureActiveTurn(state, pending);
+        setFallbackTitleIfUnset(state, pending, userText, 'prompt');
+        const turnId = state.activeTurnSequence || state.nextSequence;
+        const update = buildUserMessageUpdate(`ag:${conversationId}:user:turn:${turnId}`, userText);
+        if (update) {
+          enqueue(state, pending, update);
+          state.lastUserPromptHash = promptHash;
+          state.lastRecordedUserHash = textOnlyHash;
         }
+      } else {
+        ensureActiveTurn(state, pending);
       }
-      const turnId = state.activeTurnSequence || state.nextSequence;
-      enqueue(state, pending, buildUserMessageUpdate(`ag:${conversationId}:user:turn:${turnId}`, userText));
-      state.lastUserPromptHash = hashText(userText);
     }
   } else if (eventName === 'PostToolUse') {
+    if (state.titleSource !== 'annotation') {
+      syncAntigravityTitle(state, payload, pending, env);
+    }
     const stepIdx = typeof payload.stepIdx === 'number' ? payload.stepIdx : null;
     if (stepIdx !== null) {
       // Flush planner thinking / assistant prose written prior to this tool step.
@@ -620,10 +730,12 @@ export function handleHookEvent(payload, { env = process.env, fallbackEventName,
     }
   } else if (eventName === 'Stop') {
     syncTranscriptSteps(state, config, payload, pending);
+    syncAntigravityTitle(state, payload, pending, env);
     closeActiveTurn(state, pending, payload.terminationReason, payload.error);
   } else {
     // Unknown event: still sync any available transcript delta safely.
     syncTranscriptSteps(state, config, payload, pending);
+    syncAntigravityTitle(state, payload, pending, env);
   }
 
   const flushed = flushPending(deltaBin, state, config, pending, dataDir);

@@ -7,7 +7,8 @@
 - **Automatic zero-friction recording**: Bridges Antigravity's `SessionStart`, `PreInvocation`, `PostToolUse`, and `Stop` lifecycle hooks directly to Delta's external producer CLI contract (`delta thread create` + `delta thread append` schema-1 JSONL).
 - **Non-blocking & fail-open**: Appends records with `--acknowledge local` so local DeltaDB writes return immediately while the Delta app syncs to the cloud asynchronously. If `delta` is missing, signed out, or unavailable, hooks log diagnostics and exit cleanly without ever blocking or breaking your session.
 - **Rich timeline mapping**:
-  - Strips internal `<USER_REQUEST>` / metadata wrappers so Delta shows clean prompts and auto-derives the thread title from your first message.
+  - Automatically syncs Antigravity's generated or renamed conversation title from `annotations/<conversationId>.pbtxt` (with smart prompt fallback on turn 1), and nests Antigravity subagents as Delta child threads (`--parent`).
+  - Strips internal `<USER_REQUEST>` / metadata wrappers and embeds user-uploaded images (`.png`, `.jpg`, `.webp`, `.gif`, up to 4 MiB) inline as schema-1 image content blocks inside Delta threads.
   - Records agent thoughts (`agent_thought`), replies (`agent_message`), plan updates (`update_steps` → `plan_update`), and structured tool calls (`read`, `edit`, `execute`, `search`, `fetch`, `think`) with workspace-relative file paths.
   - Automatically attaches Git worktrees (`delta worktree create` + `delta worktree attach`) when working in a Git repository.
   - Skips recording automatically when running inside Delta via ACP (`DELTA_CURRENT_THREAD_ID` guard) to prevent duplicate threads.

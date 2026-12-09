@@ -14,8 +14,13 @@ import {
   buildPlanUpdate,
   cleanToolResultContent,
   deriveThreadTitle,
+  detectSubagentFromSteps,
+  extractUploadedImagePaths,
   extractUserRequest,
+  loadImageContentBlock,
   normalizeToolArgs,
+  parseAnnotationTitle,
+  readAntigravityTitle,
   readTranscriptSteps,
   toolInfo,
   truncateUtf8,
@@ -86,14 +91,16 @@ if (args[0] === 'thread' && args[1] === 'create') {
     process.exit(2);
   }
   const ext = flag('--external-id') || 'unknown';
-  const title = flag('--title') || 'Recorded conversation';
-  const org = flag('--organization');
+  const parent = flag('--parent');
+  const childName = flag('--name');
+  const title = childName || flag('--title') || 'Recorded conversation';
+  const org = flag('--organization') || (parent ? store.threads[parent]?.organization : null);
   const visibility = flag('--visibility') || 'private';
   let thread = Object.values(store.threads).find((t) => t.externalId === ext);
   let created = false;
   if (!thread) {
     const id = 'thread_' + (Object.keys(store.threads).length + 1);
-    thread = { id, externalId: ext, title, organization: org, visibility, nextSequence: 1, records: [], url: null };
+    thread = { id, externalId: ext, parent, title, organization: org, visibility, nextSequence: 1, records: [], url: null };
     store.threads[id] = thread;
     created = true;
     save();
@@ -205,11 +212,119 @@ process.exit(1);
   };
 }
 
-test('extractUserRequest strips XML wrappers and metadata cleanly', () => {
+test('extractUserRequest strips XML wrappers, metadata, and leading UUIDs cleanly', () => {
   const wrapped = '<USER_REQUEST>\nFix the build error\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nTime: now\n</ADDITIONAL_METADATA>';
   assert.equal(extractUserRequest(wrapped), 'Fix the build error');
   assert.equal(extractUserRequest('Plain prompt'), 'Plain prompt');
   assert.equal(deriveThreadTitle('###   Add   Delta Recorder plugin   support\nDetails here'), 'Add Delta Recorder plugin support Details here');
+  assert.equal(
+    deriveThreadTitle('df2a88fd-2181-4956-9831-b023c4b94b09 按照这个思路创建插件'),
+    '按照这个思路创建插件',
+  );
+});
+
+test('parseAnnotationTitle decodes English, UTF-8 Chinese, escaped quotes, and octal escapes', () => {
+  assert.equal(
+    parseAnnotationTitle('title:"Create Antigravity Plugin and Publish" last_user_view_time:{seconds:1}'),
+    'Create Antigravity Plugin and Publish',
+  );
+  assert.equal(
+    parseAnnotationTitle('title:"SMP协议是什么" archived:false'),
+    'SMP协议是什么',
+  );
+  assert.equal(
+    parseAnnotationTitle('title:"Fix \\"quoted\\" \\344\\270\\255\\346\\226\\207"'),
+    'Fix "quoted" 中文',
+  );
+});
+
+test('uploaded images are extracted, encoded inline, and never duplicate previous text prompt', () => {
+  const tmp = makeTempDir('delta-img-');
+  try {
+    const appDataDir = path.join(tmp, 'antigravity');
+    const annotationsDir = path.join(appDataDir, 'annotations');
+    const convId = '11111111-2222-3333-4444-555555555555';
+    const brainDir = path.join(appDataDir, 'brain', convId);
+    const logsDir = path.join(brainDir, '.system_generated', 'logs');
+    fs.mkdirSync(annotationsDir, { recursive: true });
+    fs.mkdirSync(logsDir, { recursive: true });
+
+    // 1x1 transparent PNG
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+      'base64',
+    );
+    const imgPath = path.join(brainDir, 'shot.png');
+    fs.writeFileSync(imgPath, pngBytes);
+
+    const rawImgUser = `<USER_REQUEST>\n\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-09.\n\nThe user has uploaded 1 image(s):\n- ${imgPath}\nYou can embed this image in an artifact.\n</ADDITIONAL_METADATA>`;
+    assert.deepEqual(extractUploadedImagePaths(rawImgUser), [imgPath]);
+    const block = loadImageContentBlock(imgPath);
+    assert.equal(block.type, 'image');
+    assert.equal(block.mimeType, 'image/png');
+    assert.equal(block.data, pngBytes.toString('base64'));
+
+    const dataDir = path.join(tmp, 'data');
+    const mock = createMockDeltaCli(tmp);
+    const transcriptPath = path.join(logsDir, 'transcript_full.jsonl');
+    const env = { ...process.env, DELTA_RECORDER_DATA_DIR: dataDir, DELTA_BIN: mock.bin };
+
+    // Turn 1: user sends text before annotation title exists
+    const tx = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>\nCheck thread title\n</USER_REQUEST>' },
+    ];
+    fs.writeFileSync(transcriptPath, `${tx.map((l) => JSON.stringify(l)).join('\n')}\n`, 'utf8');
+    handleHookEvent(
+      { hookEventName: 'PreInvocation', invocationNum: 0, conversationId: convId, lastUserInput: 'Check thread title', transcriptPath, artifactDirectoryPath: brainDir },
+      { env },
+    );
+
+    // Antigravity now writes real title into annotations/<id>.pbtxt
+    fs.writeFileSync(path.join(annotationsDir, `${convId}.pbtxt`), 'title:"Real Antigravity Title" last_user_view_time:{seconds:1}', 'utf8');
+    assert.equal(readAntigravityTitle(convId, { transcriptPath, artifactDirectoryPath: brainDir }), 'Real Antigravity Title');
+
+    // Turn 2: user uploads an image with empty text while Antigravity keeps lastUserInput as previous text!
+    tx.push({ step_index: 1, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: rawImgUser });
+    fs.writeFileSync(transcriptPath, `${tx.map((l) => JSON.stringify(l)).join('\n')}\n`, 'utf8');
+    handleHookEvent(
+      { hookEventName: 'PreInvocation', invocationNum: 0, conversationId: convId, lastUserInput: 'Check thread title', transcriptPath, artifactDirectoryPath: brainDir },
+      { env },
+    );
+    handleHookEvent(
+      { hookEventName: 'Stop', conversationId: convId, terminationReason: 'NO_TOOL_CALL', transcriptPath, artifactDirectoryPath: brainDir },
+      { env },
+    );
+
+    const thread = mock.readStore().threads.thread_1;
+    assert.equal(thread.title, 'Real Antigravity Title');
+    const userMsgs = thread.records.filter((r) => r.update.sessionUpdate === 'user_message');
+    assert.equal(userMsgs.length, 2, 'Should record text turn + image turn without duplicating text');
+    assert.equal(userMsgs[0].update.content[0].text, 'Check thread title');
+    assert.equal(userMsgs[1].update.content[0].type, 'image');
+    assert.equal(userMsgs[1].update.content[0].mimeType, 'image/png');
+
+    // Subagent conversation nests under parent thread_1
+    const subId = '99999999-8888-7777-6666-555555555555';
+    const subTx = path.join(tmp, 'sub_transcript.jsonl');
+    const subStep0 = {
+      step_index: 0,
+      type: 'SYSTEM_MESSAGE',
+      source: 'SYSTEM',
+      content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-09 sender=${convId} priority=HIGH content=Inspect form fields\n</SYSTEM_MESSAGE>`,
+    };
+    assert.equal(detectSubagentFromSteps([subStep0]).parentConversationId, convId);
+    fs.writeFileSync(subTx, `${JSON.stringify(subStep0)}\n`, 'utf8');
+    const subRes = handleHookEvent(
+      { hookEventName: 'SessionStart', conversationId: subId, transcriptPath: subTx },
+      { env },
+    );
+    assert.equal(subRes.status, 'ok');
+    const subThread = mock.readStore().threads[subRes.threadId];
+    assert.equal(subThread.parent, 'thread_1');
+    assert.equal(subThread.title, 'Subagent: Inspect form fields');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test('normalizeToolArgs unwraps double-encoded transcript strings and toolInfo formats titles', () => {

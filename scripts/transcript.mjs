@@ -1,9 +1,21 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 export const MAX_TEXT_BYTES = 200 * 1024;
-export const TITLE_MAX_CHARS = 120;
+export const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+export const TITLE_MAX_CHARS = 80;
+
+const IMAGE_MIME_BY_EXT = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+};
+
+const LEADING_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\s+/i;
 
 /**
  * Extract the clean user prompt text from Antigravity's XML-wrapped USER_INPUT content.
@@ -34,17 +46,187 @@ export function hashText(text) {
 }
 
 /**
- * Derive a single-line Delta thread title from the first user prompt.
+ * Derive a concise single-line Delta thread title from a prompt or task string.
+ * Strips a leading bare conversation UUID if descriptive text follows it.
  */
 export function deriveThreadTitle(text, maxChars = TITLE_MAX_CHARS) {
-  const clean = extractUserRequest(text)
+  let clean = extractUserRequest(text)
     .replace(/^#+\s*/gm, '')
     .replace(/\s+/g, ' ')
     .trim();
   if (!clean) return null;
+  if (LEADING_UUID_RE.test(clean)) {
+    const withoutUuid = clean.replace(LEADING_UUID_RE, '').trim();
+    if (withoutUuid) clean = withoutUuid;
+  }
   const chars = Array.from(clean);
   if (chars.length <= maxChars) return clean;
   return `${chars.slice(0, maxChars - 1).join('').trimEnd()}…`;
+}
+
+/**
+ * Unescape a protobuf text-format double-quoted string (including UTF-8 octal escapes).
+ */
+export function unescapeProtoTextString(raw) {
+  const bytes = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch !== '\\' || i + 1 >= raw.length) {
+      bytes.push(...Buffer.from(ch, 'utf8'));
+      continue;
+    }
+    const next = raw[i + 1];
+    if (next >= '0' && next <= '7') {
+      let oct = next;
+      if (i + 2 < raw.length && raw[i + 2] >= '0' && raw[i + 2] <= '7') oct += raw[i + 2];
+      if (i + 3 < raw.length && oct.length === 2 && raw[i + 3] >= '0' && raw[i + 3] <= '7') oct += raw[i + 3];
+      bytes.push(parseInt(oct, 8) & 0xff);
+      i += oct.length;
+    } else if (next === 'n') {
+      bytes.push(0x0a);
+      i += 1;
+    } else if (next === 'r') {
+      bytes.push(0x0d);
+      i += 1;
+    } else if (next === 't') {
+      bytes.push(0x09);
+      i += 1;
+    } else if (next === '"' || next === "'" || next === '\\') {
+      bytes.push(next.charCodeAt(0));
+      i += 1;
+    } else {
+      bytes.push(...Buffer.from(next, 'utf8'));
+      i += 1;
+    }
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+/**
+ * Parse `title:"..."` from an Antigravity annotation `.pbtxt` file.
+ */
+export function parseAnnotationTitle(pbtxt) {
+  if (typeof pbtxt !== 'string' || !pbtxt) return null;
+  const match = /(?:^|[\s{])title\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(pbtxt);
+  if (!match) return null;
+  const decoded = unescapeProtoTextString(match[1]).replace(/\s+/g, ' ').trim();
+  return decoded || null;
+}
+
+/**
+ * Infer Antigravity's appData directory (e.g. ~/.gemini/antigravity) from hook paths or env.
+ */
+export function inferAntigravityAppDataDirs({ transcriptPath, artifactDirectoryPath, env = process.env, homeDir = os.homedir() } = {}) {
+  const dirs = [];
+  const add = (dir) => {
+    if (!dir) return;
+    const resolved = path.resolve(dir);
+    if (!dirs.some((d) => d.toLowerCase() === resolved.toLowerCase())) {
+      dirs.push(resolved);
+    }
+  };
+
+  if (env.ANTIGRAVITY_APP_DATA_DIR?.trim()) {
+    add(env.ANTIGRAVITY_APP_DATA_DIR.trim());
+  }
+
+  for (const p of [artifactDirectoryPath, transcriptPath]) {
+    if (!p) continue;
+    const normalized = path.resolve(p);
+    const parts = normalized.split(path.sep);
+    const brainIdx = parts.lastIndexOf('brain');
+    if (brainIdx > 0) {
+      add(parts.slice(0, brainIdx).join(path.sep) || path.sep);
+    }
+  }
+
+  const geminiRoot = path.join(homeDir, '.gemini');
+  add(path.join(geminiRoot, 'antigravity'));
+  add(path.join(geminiRoot, 'antigravity-cli'));
+  add(path.join(geminiRoot, 'antigravity-ide'));
+  return dirs;
+}
+
+/**
+ * Read Antigravity's real conversation title from `annotations/<conversationId>.pbtxt`.
+ */
+export function readAntigravityTitle(conversationId, { transcriptPath, artifactDirectoryPath, env = process.env, homeDir = os.homedir() } = {}) {
+  if (!conversationId) return null;
+  const appDirs = inferAntigravityAppDataDirs({ transcriptPath, artifactDirectoryPath, env, homeDir });
+  for (const appDir of appDirs) {
+    const file = path.join(appDir, 'annotations', `${conversationId}.pbtxt`);
+    try {
+      const content = fs.readFileSync(file, 'utf8');
+      const title = parseAnnotationTitle(content);
+      if (title) return title;
+    } catch {
+      // File does not exist in this appData dir; try next.
+    }
+  }
+  return null;
+}
+
+/**
+ * Extract local image file paths uploaded by the user in Antigravity's `<ADDITIONAL_METADATA>`.
+ */
+export function extractUploadedImagePaths(raw) {
+  if (typeof raw !== 'string' || !raw.includes('uploaded')) return [];
+  const metaMatch = /<ADDITIONAL_METADATA>([\s\S]*?)<\/ADDITIONAL_METADATA>/i.exec(raw);
+  const section = metaMatch ? metaMatch[1] : raw;
+  const blockMatch = /The user has uploaded \d+ image\(s\):\s*([\s\S]*?)(?:\r?\n\s*(?:You can embed|NOTE:|$)|$)/i.exec(section);
+  if (!blockMatch) return [];
+
+  const paths = [];
+  for (const line of blockMatch[1].split(/\r?\n/)) {
+    const m = /^\s*-\s+(.+?)\s*$/.exec(line);
+    if (m && m[1]) {
+      paths.push(m[1].trim());
+    }
+  }
+  return paths;
+}
+
+/**
+ * Load a local image file into an ACP schema-1 inline image content block.
+ */
+export function loadImageContentBlock(filePath, maxBytes = MAX_IMAGE_BYTES) {
+  if (typeof filePath !== 'string' || !filePath.trim()) return null;
+  const cleanPath = filePath.startsWith('file:///')
+    ? decodeURIComponent(filePath.slice(8))
+    : filePath.trim();
+  const ext = path.extname(cleanPath).toLowerCase();
+  const mimeType = IMAGE_MIME_BY_EXT[ext];
+  if (!mimeType) return null;
+  try {
+    const stat = fs.statSync(cleanPath);
+    if (!stat.isFile() || stat.size === 0 || stat.size > maxBytes) return null;
+    const data = fs.readFileSync(cleanPath).toString('base64');
+    return { type: 'image', data, mimeType };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Detect whether a transcript belongs to an Antigravity subagent by inspecting step 0's SYSTEM_MESSAGE.
+ */
+export function detectSubagentFromSteps(steps) {
+  if (!Array.isArray(steps) || steps.length === 0) return null;
+  const first = steps[0];
+  if (!first || first.step_index !== 0 || first.type !== 'SYSTEM_MESSAGE' || typeof first.content !== 'string') {
+    return null;
+  }
+  const msgMatch = /\[Message\][^\n]*?\bsender=([0-9a-f-]{36})\b[^\n]*?\bcontent=([\s\S]*?)(?:<\/SYSTEM_MESSAGE>|$)/i.exec(first.content);
+  if (!msgMatch) return null;
+  const parentConversationId = msgMatch[1];
+  const taskText = msgMatch[2].trim();
+  const firstLine = taskText.split(/\r?\n/).find((l) => l.trim()) || taskText;
+  const taskTitle = deriveThreadTitle(firstLine, 68);
+  return {
+    parentConversationId,
+    taskText,
+    taskTitle: taskTitle ? `Subagent: ${taskTitle}` : 'Subagent task',
+  };
 }
 
 /**
@@ -371,11 +553,21 @@ export function buildIdleUpdate(terminationReason, errorText) {
   return update;
 }
 
-export function buildUserMessageUpdate(messageId, text) {
+export function buildUserMessageUpdate(messageId, text, imageBlocks = []) {
+  const content = [];
+  if (typeof text === 'string' && text.trim()) {
+    content.push({ type: 'text', text: truncateUtf8(text) });
+  }
+  for (const img of imageBlocks) {
+    if (img && img.type === 'image' && img.data && img.mimeType) {
+      content.push(img);
+    }
+  }
+  if (content.length === 0) return null;
   return {
     sessionUpdate: 'user_message',
     messageId,
-    content: [{ type: 'text', text: truncateUtf8(text) }],
+    content,
   };
 }
 

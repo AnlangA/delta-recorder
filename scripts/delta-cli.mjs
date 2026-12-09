@@ -194,12 +194,21 @@ export function createOrReuseThread(bin, {
   externalId,
   organization,
   visibility,
+  parentThreadId,
+  childName,
+  sharedWorktrees = false,
   timeoutMs = 5000,
 }) {
   // Note: Delta CLI forbids combining `--source` with `--title`; set titles via `session_info_update`.
   const args = ['--json', 'thread', 'create', '--source', source, '--external-id', externalId];
-  if (organization) args.push('--organization', organization);
-  if (visibility) args.push('--visibility', visibility);
+  if (parentThreadId) {
+    args.push('--parent', parentThreadId);
+    if (childName) args.push('--name', childName);
+    if (sharedWorktrees) args.push('--shared-worktrees');
+  } else {
+    if (organization) args.push('--organization', organization);
+    if (visibility) args.push('--visibility', visibility);
+  }
 
   const res = runCommandSync(bin, args, { timeoutMs });
   if (!res.ok) {
@@ -404,13 +413,18 @@ export function inviteToThread(bin, threadId, emails, timeoutMs = 10000) {
 }
 
 export function listThreads(bin, limit = 20, timeoutMs = 6000) {
-  const args = ['--json', 'thread', 'list'];
-  if (typeof limit === 'number' && limit > 0) {
-    args.push('--limit', String(limit));
-  }
-  const res = runCommandSync(bin, args, { timeoutMs });
+  const res = runCommandSync(bin, ['--json', 'thread', 'list'], { timeoutMs });
   if (!res.ok) return { ok: false, error: extractErrorMessage(res) };
-  return { ok: true, data: parseSingleJson(res.stdout) };
+  const data = parseSingleJson(res.stdout);
+  if (typeof limit === 'number' && limit > 0) {
+    if (Array.isArray(data)) {
+      return { ok: true, data: data.slice(0, limit) };
+    }
+    if (data && Array.isArray(data.threads)) {
+      return { ok: true, data: { ...data, threads: data.threads.slice(0, limit) } };
+    }
+  }
+  return { ok: true, data };
 }
 
 export function showThread(bin, threadId, format = 'summarize', timeoutMs = 6000) {
