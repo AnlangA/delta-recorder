@@ -1,0 +1,484 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { findDeltaBinary } from '../scripts/delta-cli.mjs';
+import { runManageCommand } from '../scripts/manage.mjs';
+import { handleHookEvent } from '../scripts/record.mjs';
+import { loadSessionState } from '../scripts/state.mjs';
+import {
+  buildPlanUpdate,
+  cleanToolResultContent,
+  deriveThreadTitle,
+  extractUserRequest,
+  normalizeToolArgs,
+  readTranscriptSteps,
+  toolInfo,
+  truncateUtf8,
+} from '../scripts/transcript.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = path.resolve(__dirname, '..');
+
+function makeTempDir(prefix = 'delta-recorder-test-') {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+/**
+ * Create a cross-platform mock delta CLI wrapper (.cmd on Windows, sh on POSIX)
+ * backed by a small Node script that persists threads & appended records to a JSON file.
+ */
+function createMockDeltaCli(tmpDir, { signedIn = true, failNextAppend = false } = {}) {
+  const storeFile = path.join(tmpDir, 'mock-delta-store.json');
+  fs.writeFileSync(
+    storeFile,
+    JSON.stringify({
+      signedIn,
+      failNextAppend,
+      threads: {},
+      appends: [],
+      worktrees: [],
+    }),
+    'utf8',
+  );
+
+  const mockJs = path.join(tmpDir, 'mock-delta.mjs');
+  fs.writeFileSync(
+    mockJs,
+    `import fs from 'node:fs';
+const storePath = ${JSON.stringify(storeFile)};
+const store = JSON.parse(fs.readFileSync(storePath, 'utf8'));
+const args = process.argv.slice(2).filter((a) => a !== '--json');
+
+function save() { fs.writeFileSync(storePath, JSON.stringify(store, null, 2), 'utf8'); }
+function flag(name) {
+  const i = args.indexOf(name);
+  return i >= 0 ? args[i + 1] : null;
+}
+
+if (args[0] === '--version') {
+  console.log('delta 0.31.3-mock');
+  process.exit(0);
+}
+if (args[0] === 'thread' && args[1] === 'contract') {
+  console.log(JSON.stringify({ operation: 'contract', min: 8, max: 13 }));
+  process.exit(0);
+}
+if (args[0] === 'auth' && args[1] === 'status') {
+  if (store.signedIn) {
+    console.log(JSON.stringify({ status: 'signed_in', account: { account_id: 'user_mock', login: 'tester' } }));
+  } else {
+    console.log(JSON.stringify({ status: 'signed_out' }));
+  }
+  process.exit(0);
+}
+if (args[0] === 'org' && args[1] === 'list') {
+  console.log(JSON.stringify({ operation: 'listed', organizations: [{ id: 'org_mock', name: 'Test Org', current: true }] }));
+  process.exit(0);
+}
+if (args[0] === 'thread' && args[1] === 'create') {
+  const ext = flag('--external-id') || 'unknown';
+  const title = flag('--title') || 'Recorded conversation';
+  const org = flag('--organization');
+  const visibility = flag('--visibility') || 'private';
+  let thread = Object.values(store.threads).find((t) => t.externalId === ext);
+  let created = false;
+  if (!thread) {
+    const id = 'thread_' + (Object.keys(store.threads).length + 1);
+    thread = { id, externalId: ext, title, organization: org, visibility, nextSequence: 1, records: [], url: null };
+    store.threads[id] = thread;
+    created = true;
+    save();
+  }
+  console.log(JSON.stringify({ operation: 'created', thread_id: thread.id, created }));
+  process.exit(0);
+}
+if (args[0] === 'thread' && args[1] === 'status') {
+  const tid = args[2];
+  const thread = store.threads[tid];
+  if (!thread) {
+    console.error(JSON.stringify({ error: 'thread not found' }));
+    process.exit(1);
+  }
+  console.log(JSON.stringify({
+    operation: 'status',
+    thread_id: thread.id,
+    title: thread.title,
+    url: thread.url,
+    visibility: thread.url ? 'organization' : 'private',
+    producer: { source: flag('--source'), external_id: flag('--external-id'), next_sequence: thread.nextSequence },
+  }));
+  process.exit(0);
+}
+if (args[0] === 'thread' && args[1] === 'append') {
+  const tid = args[2];
+  const thread = store.threads[tid];
+  if (!thread) {
+    console.error(JSON.stringify({ error: 'thread not found' }));
+    process.exit(1);
+  }
+  if (!thread.organization) {
+    console.error(JSON.stringify({ error: 'share this thread or record an upload intent before appending records' }));
+    process.exit(1);
+  }
+  if (store.failNextAppend) {
+    store.failNextAppend = false;
+    save();
+    console.error(JSON.stringify({ error: 'simulated sequence conflict' }));
+    process.exit(1);
+  }
+  const stdin = fs.readFileSync(0, 'utf8').trim();
+  const lines = stdin ? stdin.split(/\\r?\\n/) : [];
+  for (const line of lines) {
+    const rec = JSON.parse(line);
+    if (rec.sequence !== thread.nextSequence) {
+      console.error(JSON.stringify({ error: 'sequence mismatch: expected ' + thread.nextSequence + ' got ' + rec.sequence }));
+      process.exit(1);
+    }
+    thread.records.push(rec);
+    if (rec.update?.sessionUpdate === 'session_info_update' && rec.update.title) {
+      thread.title = rec.update.title;
+    }
+    thread.nextSequence += 1;
+    store.appends.push({ threadId: tid, record: rec });
+    console.log(JSON.stringify({
+      operation: 'appended',
+      thread_id: tid,
+      sequence: rec.sequence,
+      next_sequence: thread.nextSequence,
+      duplicate: false,
+      disposition: 'recorded',
+      turn_sequence: rec.turnSequence ?? null,
+      version: 'mock.1',
+    }));
+  }
+  save();
+  process.exit(0);
+}
+if (args[0] === 'thread' && args[1] === 'share') {
+  const tid = args[2];
+  const thread = store.threads[tid];
+  if (!thread) process.exit(1);
+  thread.url = 'https://delta.dev/join/share_' + tid;
+  save();
+  console.log(JSON.stringify({ operation: 'shared', thread_id: tid, share_id: 'share_' + tid, url: thread.url }));
+  process.exit(0);
+}
+if (args[0] === 'worktree' && args[1] === 'create') {
+  const ref = 'wt_' + (store.worktrees.length + 1);
+  store.worktrees.push({ ref, repo: args[2] });
+  save();
+  console.log(JSON.stringify({ operation: 'created', worktree_id: ref, reference: ref }));
+  process.exit(0);
+}
+if (args[0] === 'worktree' && args[1] === 'attach') {
+  console.log(JSON.stringify({ operation: 'attached', reference: args[args.length - 1], thread_id: flag('--thread') }));
+  process.exit(0);
+}
+console.error(JSON.stringify({ error: 'unsupported mock command: ' + args.join(' ') }));
+process.exit(1);
+`,
+    'utf8',
+  );
+
+  let wrapper;
+  if (process.platform === 'win32') {
+    wrapper = path.join(tmpDir, 'mock-delta.cmd');
+    fs.writeFileSync(wrapper, `@echo off\r\n"${process.execPath}" "${mockJs}" %*\r\n`, 'utf8');
+  } else {
+    wrapper = path.join(tmpDir, 'mock-delta');
+    fs.writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${mockJs}" "$@"\n`, 'utf8');
+    fs.chmodSync(wrapper, 0o755);
+  }
+
+  return {
+    bin: wrapper,
+    readStore: () => JSON.parse(fs.readFileSync(storeFile, 'utf8')),
+  };
+}
+
+test('extractUserRequest strips XML wrappers and metadata cleanly', () => {
+  const wrapped = '<USER_REQUEST>\nFix the build error\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nTime: now\n</ADDITIONAL_METADATA>';
+  assert.equal(extractUserRequest(wrapped), 'Fix the build error');
+  assert.equal(extractUserRequest('Plain prompt'), 'Plain prompt');
+  assert.equal(deriveThreadTitle('###   Add   Delta Recorder plugin   support\nDetails here'), 'Add Delta Recorder plugin support Details here');
+});
+
+test('normalizeToolArgs unwraps double-encoded transcript strings and toolInfo formats titles', () => {
+  const normalized = normalizeToolArgs({
+    Path: '"e:\\\\workspace\\\\DeltaPlug\\\\plugin.json"',
+    StartLine: '1',
+    EndLine: '20',
+  });
+  assert.equal(normalized.Path, 'e:\\workspace\\DeltaPlug\\plugin.json');
+
+  const info = toolInfo('read_file', normalized, 'e:\\workspace\\DeltaPlug');
+  assert.equal(info.kind, 'read');
+  assert.equal(info.title, 'Read plugin.json (1-20)');
+
+  const plan = buildPlanUpdate({
+    steps: [
+      { title: 'Build manifest', status: 'done' },
+      { title: 'Run tests', status: 'in_progress' },
+      { title: 'Publish repo', status: 'pending' },
+    ],
+  });
+  assert.equal(plan.sessionUpdate, 'plan_update');
+  assert.deepEqual(
+    plan.plan.entries.map((e) => e.status),
+    ['completed', 'in_progress', 'pending'],
+  );
+});
+
+test('truncateUtf8 preserves valid UTF-8 and cleanToolResultContent strips timestamps', () => {
+  const longEmoji = '🚀'.repeat(200);
+  const cut = truncateUtf8(longEmoji, 120);
+  assert.ok(Buffer.byteLength(cut, 'utf8') <= 120);
+  assert.ok(cut.includes('[truncated by delta-recorder]'));
+
+  const cleaned = cleanToolResultContent('Created At: 2026-12-09T15:00:00+08:00\nCompleted At: 2026-12-09T15:00:01+08:00\nHello result');
+  assert.equal(cleaned, 'Hello result');
+});
+
+test('findDeltaBinary ignores Windows .lnk shortcuts and respects DELTA_BIN', () => {
+  const tmp = makeTempDir('delta-find-');
+  try {
+    const fakeLnk = path.join(tmp, 'delta.lnk');
+    fs.writeFileSync(fakeLnk, 'shortcut', 'utf8');
+    const foundOnlyLnk = findDeltaBinary({ PATH: tmp, LOCALAPPDATA: tmp }, 'win32', tmp);
+    assert.equal(foundOnlyLnk, null);
+
+    const fakeExe = path.join(tmp, 'delta.exe');
+    fs.writeFileSync(fakeExe, 'MZ', 'utf8');
+    const foundExe = findDeltaBinary({ DELTA_BIN: fakeExe, PATH: '' }, 'win32', tmp);
+    assert.equal(foundExe, fakeExe);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('full lifecycle hooks record incrementally without duplicates and handle sequence recovery', () => {
+  const tmp = makeTempDir('delta-lifecycle-');
+  try {
+    const dataDir = path.join(tmp, 'data');
+    const mock = createMockDeltaCli(tmp);
+    const transcriptPath = path.join(tmp, 'transcript.jsonl');
+    const convId = 'conv-test-001';
+    const env = {
+      ...process.env,
+      DELTA_RECORDER_DATA_DIR: dataDir,
+      DELTA_BIN: mock.bin,
+    };
+
+    // 1. SessionStart
+    const r1 = handleHookEvent(
+      {
+        hookEventName: 'SessionStart',
+        conversationId: convId,
+        workspacePaths: [tmp],
+        transcriptPath,
+        cwd: tmp,
+      },
+      { env },
+    );
+    assert.equal(r1.status, 'ok');
+    assert.equal(r1.threadId, 'thread_1');
+
+    // 2. PreInvocation (invocationNum: 0)
+    const r2 = handleHookEvent(
+      {
+        hookEventName: 'PreInvocation',
+        invocationNum: 0,
+        conversationId: convId,
+        lastUserInput: '<USER_REQUEST>\nBuild a Delta plugin\n</USER_REQUEST>',
+        transcriptPath,
+        cwd: tmp,
+      },
+      { env },
+    );
+    assert.equal(r2.status, 'ok');
+    assert.equal(r2.appended, 3); // state_update(running) + session_info_update(title) + user_message
+
+    // 3. Subsequent PreInvocation (invocationNum: 1) should be fast noop
+    const r2b = handleHookEvent(
+      {
+        hookEventName: 'PreInvocation',
+        invocationNum: 1,
+        conversationId: convId,
+        transcriptPath,
+      },
+      { env },
+    );
+    assert.equal(r2b.status, 'noop');
+
+    // Write transcript steps up to step 2 (USER_INPUT, PLANNER_RESPONSE, GENERIC tool result)
+    const lines = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>\nBuild a Delta plugin\n</USER_REQUEST>' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        thinking: 'Checking plugin manifest.',
+        tool_calls: [{ name: 'read_file', args: { Path: '"plugin.json"' } }],
+      },
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        source: 'MODEL',
+        content: 'Created At: 2026-12-09\nCompleted At: 2026-12-09\n{"name":"delta-recorder"}',
+      },
+    ];
+    fs.writeFileSync(transcriptPath, `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`, 'utf8');
+
+    // 4. PostToolUse for step 2
+    const r3 = handleHookEvent(
+      {
+        hookEventName: 'PostToolUse',
+        conversationId: convId,
+        stepIdx: 2,
+        toolCall: { id: 'toolu_01', name: 'read_file', args: { Path: path.join(tmp, 'plugin.json') } },
+        transcriptPath,
+        workspacePaths: [tmp],
+        cwd: tmp,
+      },
+      { env },
+    );
+    assert.equal(r3.status, 'ok');
+
+    // Append final assistant reply to transcript
+    lines.push({
+      step_index: 3,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      thinking: 'All done.',
+      content: 'The Delta plugin is ready!',
+    });
+    fs.writeFileSync(transcriptPath, `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`, 'utf8');
+
+    // 5. Stop hook
+    const r4 = handleHookEvent(
+      {
+        hookEventName: 'Stop',
+        conversationId: convId,
+        terminationReason: 'NO_TOOL_CALL',
+        transcriptPath,
+        cwd: tmp,
+      },
+      { env },
+    );
+    assert.equal(r4.status, 'ok');
+
+    // Inspect recorded Delta thread
+    const store = mock.readStore();
+    const thread = store.threads.thread_1;
+    assert.equal(thread.title, 'Build a Delta plugin');
+    const types = thread.records.map((r) => r.update.sessionUpdate);
+    // Verify no duplicate user_message or duplicate tool_call IDs!
+    assert.equal(types.filter((t) => t === 'user_message').length, 1);
+    assert.equal(types.filter((t) => t === 'agent_message').length, 1);
+    assert.equal(types.filter((t) => t === 'agent_thought').length, 2);
+    const toolIds = new Set(
+      thread.records
+        .filter((r) => r.update.sessionUpdate === 'tool_call_update')
+        .map((r) => r.update.toolCallId),
+    );
+    assert.equal(toolIds.size, 1, 'Start and completion updates must share a single toolCallId');
+    assert.equal(types[0], 'state_update');
+    assert.equal(thread.records[0].update.state, 'running');
+    assert.equal(types[types.length - 1], 'state_update');
+    assert.equal(thread.records[thread.records.length - 1].update.state, 'idle');
+
+    // Verify strictly monotonic sequences starting at 1
+    thread.records.forEach((rec, i) => {
+      assert.equal(rec.sequence, i + 1);
+      assert.equal(rec.schemaVersion, 1);
+    });
+
+    // Test manage.mjs status & share
+    const status = runManageCommand(['status', '--conversation', convId], env);
+    assert.equal(status.ok, true);
+    assert.equal(status.activeSession.threadId, 'thread_1');
+    assert.equal(status.cli.auth.signedIn, true);
+
+    const shared = runManageCommand(['share', '--conversation', convId], env);
+    assert.equal(shared.ok, true);
+    assert.equal(shared.data.url, 'https://delta.dev/join/share_thread_1');
+
+    // Test pause & resume
+    const paused = runManageCommand(['pause'], env);
+    assert.equal(paused.paused, true);
+    const skipped = handleHookEvent({ hookEventName: 'Stop', conversationId: convId }, { env });
+    assert.equal(skipped.status, 'skipped');
+    const resumed = runManageCommand(['resume'], env);
+    assert.equal(resumed.paused, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('ACP recursion guard and CLI subprocess fail-open safety', () => {
+  const tmp = makeTempDir('delta-guard-');
+  try {
+    const dataDir = path.join(tmp, 'data');
+
+    // Guard when DELTA_CURRENT_THREAD_ID is set
+    const guarded = handleHookEvent(
+      { hookEventName: 'SessionStart', conversationId: 'conv-acp' },
+      { env: { ...process.env, DELTA_RECORDER_DATA_DIR: dataDir, DELTA_CURRENT_THREAD_ID: 'thread_parent' } },
+    );
+    assert.equal(guarded.status, 'skipped');
+
+    // Subprocess invocation via stdin with missing delta CLI MUST still output {} and exit 0
+    const childEnv = { ...process.env };
+    const filteredPath = (childEnv.PATH || childEnv.Path || '')
+      .split(path.delimiter)
+      .filter((dir) => dir && !fs.existsSync(path.join(dir, process.platform === 'win32' ? 'delta.exe' : 'delta')))
+      .join(path.delimiter);
+    for (const k of Object.keys(childEnv)) {
+      if (k.toLowerCase() === 'path') delete childEnv[k];
+    }
+    childEnv.PATH = filteredPath;
+    delete childEnv.DELTA_BIN;
+    childEnv.LOCALAPPDATA = tmp;
+    childEnv.HOME = tmp;
+    childEnv.USERPROFILE = tmp;
+    childEnv.DELTA_RECORDER_DATA_DIR = dataDir;
+    const stdout = execFileSync(process.execPath, [path.join(PLUGIN_ROOT, 'scripts', 'record.mjs'), 'SessionStart'], {
+      input: JSON.stringify({ conversationId: 'conv-missing-delta', hookEventName: 'SessionStart' }),
+      encoding: 'utf8',
+      env: childEnv,
+    });
+    assert.deepEqual(JSON.parse(stdout.trim()), {});
+    const saved = loadSessionState(dataDir, 'conv-missing-delta');
+    assert.match(saved.lastError || '', /not found/i);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('readTranscriptSteps handles incremental cursor reads cleanly', () => {
+  const tmp = makeTempDir('delta-tx-');
+  try {
+    const p = path.join(tmp, 'transcript.jsonl');
+    fs.writeFileSync(
+      p,
+      `${JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'hi' })}\n` +
+      `${JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: 'hello' })}\n` +
+      '{"incomplete_json":\n',
+      'utf8',
+    );
+    const res1 = readTranscriptSteps(p, -1);
+    assert.equal(res1.steps.length, 2);
+    assert.equal(res1.maxStepIndex, 1);
+
+    const res2 = readTranscriptSteps(p, 0);
+    assert.equal(res2.steps.length, 1);
+    assert.equal(res2.steps[0].step_index, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

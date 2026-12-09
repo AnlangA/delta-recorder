@@ -1,0 +1,28 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "delta-recorder",
+  "displayName": "Delta Recorder",
+  "version": "0.1.0",
+  "description": "Unofficial community integration that automatically records coding sessions, tool calls, and Git worktrees into Zed Delta via lifecycle hooks.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Check the Delta recording status for this session",
+    "Share the current recorded Delta thread and show its join link",
+    "List recent Delta threads and inspect Delta blame for this workspace"
+  ],
+  "author": {
+    "name": "AnlangA",
+    "url": "https://github.com/AnlangA"
+  },
+  "homepage": "https://github.com/AnlangA/delta-recorder",
+  "repository": "https://github.com/AnlangA/delta-recorder",
+  "license": "MIT",
+  "keywords": [
+    "delta",
+    "zed",
+    "deltadb",
+    "recording",
+    "collaboration",
+    "hooks"
+  ]
+}

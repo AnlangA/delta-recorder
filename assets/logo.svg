@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none" role="img" aria-label="Delta Recorder logo">
+  <defs>
+    <linearGradient id="delta-grad" x1="40" y1="36" x2="216" y2="216" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="52%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#4338CA"/>
+    </linearGradient>
+    <linearGradient id="rec-grad" x1="164" y1="154" x2="218" y2="208" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FB7185"/>
+      <stop offset="100%" stop-color="#E11D48"/>
+    </linearGradient>
+  </defs>
+  <!-- Outer Delta Triangle with generous ~12% padding for both light and dark themes -->
+  <path
+    d="M128 36L218 202H38L128 36Z"
+    stroke="url(#delta-grad)"
+    stroke-width="20"
+    stroke-linejoin="round"
+    stroke-linecap="round"
+  />
+  <!-- Inner subtle facet triangle -->
+  <path
+    d="M128 88L174 174H82L128 88Z"
+    fill="url(#delta-grad)"
+    fill-opacity="0.24"
+  />
+  <!-- Recording indicator halo + dot -->
+  <circle cx="192" cy="184" r="30" fill="#F43F5E" fill-opacity="0.22"/>
+  <circle cx="192" cy="184" r="19" fill="url(#rec-grad)" stroke="#FFFFFF" stroke-width="4"/>
+</svg>
