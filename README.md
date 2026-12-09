@@ -78,7 +78,7 @@ node scripts/manage.mjs resume
 
 ```bash
 # Run unit & integration tests (zero dependencies, built-in Node test runner)
-node --test tests/*.test.mjs
+node --test tests/recorder.test.mjs
 
 # Validate plugin manifest, hooks, skills, and assets strictly
 agy plugin validate --strict .

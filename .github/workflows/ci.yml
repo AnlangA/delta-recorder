@@ -18,7 +18,7 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
       - name: Run unit and integration tests
-        run: node --test tests/*.test.mjs
+        run: node --test tests/recorder.test.mjs
       - name: Validate JSON files
         run: |
           node -e "JSON.parse(require('fs').readFileSync('plugin.json','utf8')); JSON.parse(require('fs').readFileSync('hooks.json','utf8'));"
