@@ -78,11 +78,9 @@ function ensureBinding(deltaBin, state, config, payload, dataDir, env) {
 
   const organization = resolveTargetOrganization(deltaBin, config, env);
   const visibility = env?.DELTA_VISIBILITY?.trim() || config.visibility || 'private';
-  const initialTitle = deriveThreadTitle(payload.lastUserInput || '');
   const created = createOrReuseThread(deltaBin, {
     source: config.source,
     externalId: state.conversationId,
-    title: initialTitle || undefined,
     organization: organization || undefined,
     visibility: organization ? visibility : undefined,
   });
@@ -94,10 +92,6 @@ function ensureBinding(deltaBin, state, config, payload, dataDir, env) {
   }
 
   state.threadId = created.threadId;
-  if (initialTitle && created.created) {
-    state.title = initialTitle;
-    state.titleSet = true;
-  }
 
   // Query authoritative frontier so resumed or recreated local state never reuses sequence numbers.
   const status = getThreadStatus(deltaBin, {

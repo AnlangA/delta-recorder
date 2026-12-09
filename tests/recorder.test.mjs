@@ -81,6 +81,10 @@ if (args[0] === 'org' && args[1] === 'list') {
   process.exit(0);
 }
 if (args[0] === 'thread' && args[1] === 'create') {
+  if (flag('--source') && flag('--title')) {
+    console.error("error: the argument '--source <SOURCE>' cannot be used with '--title <TITLE>'");
+    process.exit(2);
+  }
   const ext = flag('--external-id') || 'unknown';
   const title = flag('--title') || 'Recorded conversation';
   const org = flag('--organization');
@@ -274,11 +278,12 @@ test('full lifecycle hooks record incrementally without duplicates and handle se
       DELTA_BIN: mock.bin,
     };
 
-    // 1. SessionStart
+    // 1. SessionStart (even when lastUserInput is already populated, must not pass --title with --source)
     const r1 = handleHookEvent(
       {
         hookEventName: 'SessionStart',
         conversationId: convId,
+        lastUserInput: '<USER_REQUEST>\nBuild a Delta plugin\n</USER_REQUEST>',
         workspacePaths: [tmp],
         transcriptPath,
         cwd: tmp,

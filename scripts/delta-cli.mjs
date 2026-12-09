@@ -192,13 +192,12 @@ export function listOrganizations(bin) {
 export function createOrReuseThread(bin, {
   source = DEFAULT_SOURCE,
   externalId,
-  title,
   organization,
   visibility,
   timeoutMs = 5000,
 }) {
+  // Note: Delta CLI forbids combining `--source` with `--title`; set titles via `session_info_update`.
   const args = ['--json', 'thread', 'create', '--source', source, '--external-id', externalId];
-  if (title) args.push('--title', title);
   if (organization) args.push('--organization', organization);
   if (visibility) args.push('--visibility', visibility);
 
