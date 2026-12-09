@@ -13,6 +13,8 @@ import {
   findGitRoot,
   getThreadStatus,
   listOrganizations,
+  threadCaptureStart,
+  threadCaptureStop,
 } from './delta-cli.mjs';
 import {
   appendLog,
@@ -204,9 +206,18 @@ function primaryWorkspaceRoot(payload, state) {
   return undefined;
 }
 
+function isInternalScratchPath(filePath) {
+  const norm = String(filePath || '').replace(/\\/g, '/').toLowerCase();
+  return norm.includes('/.gemini/antigravity/brain/') ||
+    norm.includes('/.gemini/antigravity-cli/brain/') ||
+    norm.includes('/.gemini/antigravity-ide/brain/') ||
+    norm.includes('/.system_generated/') ||
+    norm.includes('/plugin_data/');
+}
+
 function trackTouchedFile(state, rawArgs, workspaceRoot) {
   const target = extractToolTargetPath(rawArgs);
-  if (!target) return;
+  if (!target || isInternalScratchPath(target)) return;
   const rel = displayPath(target, workspaceRoot) || target;
   if (!state.touchedFiles.includes(rel)) {
     state.touchedFiles.push(rel);
@@ -748,9 +759,14 @@ export function handleHookEvent(payload, { env = process.env, fallbackEventName,
       let outputText = '';
       let mediaBlocks = [];
       let hasOutput = Boolean(payload.error);
+      let stepStartedAtMs = null;
       if (!payload.error && stepIdx !== null && state.transcriptPath) {
         const stepRow = readTranscriptStepByIndex(state.transcriptPath, stepIdx);
         if (stepRow) {
+          if (typeof stepRow.created_at === 'string') {
+            const parsedTs = Date.parse(stepRow.created_at);
+            if (Number.isFinite(parsedTs)) stepStartedAtMs = parsedTs;
+          }
           if (config.recordToolOutput && typeof stepRow.content === 'string') {
             outputText = cleanToolResultContent(stepRow.content);
             hasOutput = true;
@@ -763,6 +779,27 @@ export function handleHookEvent(payload, { env = process.env, fallbackEventName,
             if (mediaBlocks.length > 0) hasOutput = true;
           }
         }
+      }
+
+      if (!payload.error && config.captureEdits === true && EDIT_TOOL_NAMES.has(toolName) && state.threadId) {
+        const endedAtMs = Date.now();
+        const startedAtMs = stepStartedAtMs && stepStartedAtMs <= endedAtMs ? stepStartedAtMs : (endedAtMs - 1000);
+        threadCaptureStart(deltaBin, {
+          threadId: state.threadId,
+          source: config.source,
+          externalId: state.conversationId,
+          toolCallId,
+          startedAtMs,
+          timeoutMs: 2000,
+        });
+        threadCaptureStop(deltaBin, {
+          threadId: state.threadId,
+          source: config.source,
+          externalId: state.conversationId,
+          toolCallId,
+          endedAtMs,
+          timeoutMs: 2000,
+        });
       }
 
       const diffContent = (!payload.error && config.recordDiffs !== false)

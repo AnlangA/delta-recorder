@@ -15,6 +15,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   recordDiffs: true,
   recordSummaries: true,
   recordToolMedia: true,
+  captureEdits: false,
   source: 'antigravity',
   producerName: 'Antigravity',
   organization: null,

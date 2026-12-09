@@ -22,24 +22,26 @@
 
 ### 2. Full Delta MCP Tool Server (`mcp_config.json` → `delta-recorder_delta`)
 
-Exposes 14 typed, zero-dependency MCP tools covering every probed Delta CLI feature:
+Exposes **16 typed, zero-dependency MCP tools** covering 100% of probed Delta CLI capabilities:
 
 | MCP Tool | Capabilities |
 | --- | --- |
-| `delta_status` | CLI version, contract compatibility, auth status, orgs, recorder config, active session, live thread status, logs |
-| `delta_recording_control` | `pause` / `resume` (global or session), update recording config toggles, manual `sync` backfill |
+| `delta_status` | Compact CLI version, contract, auth, orgs, recorder config, active session counts (`verbose: true` for full map), live thread status, logs |
+| `delta_recording_control` | `pause` / `resume` (global or session), update config toggles (`recordImages`/`recordFiles`/`recordDiffs`/`recordSummaries`/`captureEdits`…), manual `sync` backfill |
 | `delta_attach_file` | Attach any local file (image, audio, PDF, CSV, XLSX, DOCX, code), external URL (`resource_link`), `notice`, or rename title |
 | `delta_thread_list` | List persisted threads (`limit`, `subagents`) |
-| `delta_thread_show` | Read transcript (`summarize`, `prose`, `full`, `messages`, `highlights`, `comments`) |
+| `delta_thread_show` | Read one or multiple transcripts (`summarize`, `prose`, `full`, `messages`, `highlights`, `comments`, `--current`) |
 | `delta_thread_search` | Full Delta query syntax (`repo:`, `from:`, `title:`, `body:`, `after:`, `wrote:`, `--local`, `--similar-to`) |
 | `delta_thread_ask` | Ask natural-language questions answered across persisted Delta threads (`delta thread ask`) |
 | `delta_thread_tree` | Inspect parent/child/fork thread hierarchy (`delta thread tree`) |
 | `delta_thread_share` | `share` (`--visibility organization`), `unshare`, and `invite` collaborators by email |
-| `delta_thread_manage` | `create`, `fork`, `sync`, `archive`, `unarchive`, `stop`, `discard`, `delete`, `send` (inter-thread messaging), `merge` |
+| `delta_thread_manage` | `create` (incl. `--fork-after`), `status`, `fork` (incl. version/anchor rewind), `sync`, `archive`, `unarchive`, `stop`, `discard`, `delete`, `send`, `merge`, `import` (Conductor), `inspect`, `request`, `data`, `capture_start`/`capture_stop` |
 | `delta_worktree` | `list`, `create`, `attach`, `detach`, `diff` (incl. `--merge` preview), `merge`, `mount`, `separate`, and `add` (`delta add`) |
-| `delta_note` | Persistent file-range notes (`kinds`, `list`, `show`, `add`, `remove`) |
-| `delta_blame` | Line-level Git & AI tool-call attribution (`delta blame` v1/v2) and rewritten commit aliasing (`delta commit alias`) |
-| `delta_account` | `auth_status`, `org_list`, `org_current`, `org_create`, `org_switch`, `org_invite`, `open` desktop app, `update_check`, `mcp_search` |
+| `delta_live` | Long-lived connections owned by the MCP daemon: live checkout/thread mounts (`mount_checkout`, `mount_thread`, `unmount`, `list_mounts`), bounded live event snapshot (`watch_thread`), and local Personal Runner (`runner_start`, `runner_status`, `runner_stop`) |
+| `delta_note` | Persistent file-range notes (`kinds`, `list`, `show`, `add` via `--text` or `--payload-file`, `remove`) |
+| `delta_blame` | Line-level Git & AI tool-call attribution (`delta blame` v1/v2), `--json-schema`, and rewritten commit aliasing (`delta commit alias`) |
+| `delta_account` | Full auth (`auth_status`/`login`/`wait`/`cancel`/`logout`), orgs (`list`/`current`/`create`/`switch`/`invite`), `open`, `update_check`/`install`, `integration_register`, `gpui_state`, `mcp_search` |
+| `delta_db` | Local DeltaDB SQLite storage inspection (`users`, `stats`, `attribute`, `worktree_files`, `node`, `root`) |
 
 ### 3. Bundled Slash-Command Skills (`skills/`)
 - `/delta-status` — Status diagnostics, pause/resume/config, file attachment, organizations & Delta MCP search
@@ -75,6 +77,8 @@ agy plugin install ./delta-recorder
 | Environment Variable | Purpose |
 | --- | --- |
 | `DELTA_BIN` | Explicit path to the `delta` / `delta.exe` binary (overrides automatic cross-platform discovery). |
+| `DELTA_CHANNEL` | Optional Delta data channel flag (`stable`, `trunk`, or `dev`). |
+| `DELTA_CLI_DATABASE_DIR` | Optional override for Delta's SQLite database directory (`--database-dir`). |
 | `DELTA_ORGANIZATION` | Override the Delta organization ID used for newly recorded threads (defaults to active org from `delta org list`). |
 | `DELTA_VISIBILITY` | Initial cloud record visibility: `private` (default) or `organization`. |
 | `DELTA_RECORDER_DISABLED` | Set to `1` or `true` to disable automatic recording without disabling the plugin. |

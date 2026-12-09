@@ -26,8 +26,9 @@ Prefer the bundled `delta-recorder_delta` MCP server tool `delta_worktree`; fall
    - Diff worktree (or preview a merge without modifying files): `{ "action": "diff", "reference": "<worktree-ref>", "mergeSource": "<source-ref>" }`.
    - Merge timelines: `{ "action": "merge", "reference": "<source-ref>", "destinationReference": "<dest-ref>" }`.
 
-4. **Mount or separate checkouts**:
-   - Mount: `{ "action": "mount", "reference": "<worktree-ref>", "directory": "<dir>", "existingCheckout": false }`.
+4. **Mount, live-sync existing checkouts, or separate checkouts**:
+   - Live background checkout sync (keeps `delta worktree mount --existing-checkout` or `delta thread mount` running while Antigravity is open so uncommitted local edits sync live): call `delta_live` with `action: "mount_checkout"` (`reference`, `directory`), `action: "mount_thread"` (`threadId`), `action: "list_mounts"`, or `action: "unmount"` (`mountId`).
+   - One-shot CLI mount: `delta_worktree` with `{ "action": "mount", "reference": "<worktree-ref>", "directory": "<dir>", "existingCheckout": false }`.
    - Separate shared checkout: `{ "action": "separate", "directory": "<checkout-dir>" }`.
 
 5. **Sync untracked directories/files (`delta add`)**:

@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -77,6 +77,22 @@ export function findDeltaBinary(env = process.env, platform = process.platform, 
   return null;
 }
 
+/**
+ * Optional global Delta channel / database-dir flags controlled via env (`DELTA_CHANNEL`, `DELTA_CLI_DATABASE_DIR`).
+ */
+export function globalDeltaFlags(env = process.env) {
+  const flags = [];
+  const channel = env?.DELTA_CHANNEL?.trim()?.toLowerCase();
+  if (channel === 'dev' || channel === 'trunk' || channel === 'stable') {
+    flags.push(`--${channel}`);
+  }
+  const dbDir = env?.DELTA_CLI_DATABASE_DIR?.trim();
+  if (dbDir) {
+    flags.push('--database-dir', dbDir);
+  }
+  return flags;
+}
+
 export function runCommandSync(binary, args, { input, cwd, timeoutMs = 5000, env } = {}) {
   try {
     const isWinBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binary);
@@ -140,14 +156,22 @@ export function extractErrorMessage(result) {
 }
 
 function runDeltaJson(bin, args, opts = {}) {
-  const res = runCommandSync(bin, ['--json', ...args], opts);
+  const prefix = globalDeltaFlags(opts.env || process.env);
+  const res = runCommandSync(bin, [...prefix, '--json', ...args], opts);
   if (!res.ok) return { ok: false, error: extractErrorMessage(res), raw: res.stdout || res.stderr };
   const data = parseSingleJson(res.stdout);
   return { ok: true, data: data !== null ? data : res.stdout.trim() };
 }
 
+function runDeltaJsonLines(bin, args, opts = {}) {
+  const prefix = globalDeltaFlags(opts.env || process.env);
+  const res = runCommandSync(bin, [...prefix, '--json', ...args], opts);
+  if (!res.ok) return { ok: false, error: extractErrorMessage(res), raw: res.stdout || res.stderr };
+  return { ok: true, data: parseJsonLines(res.stdout), raw: res.stdout.trim() };
+}
+
 /* ============================================================================
- * Account, Auth, Organizations, App & Updates
+ * Account, Auth, Organizations, Integrations, App & Updates
  * ========================================================================== */
 
 export function getDeltaVersion(bin) {
@@ -170,7 +194,7 @@ export function checkContract(bin) {
 }
 
 export function checkAuthStatus(bin) {
-  const res = runCommandSync(bin, ['--json', 'auth', 'status'], { timeoutMs: 4000 });
+  const res = runCommandSync(bin, [...globalDeltaFlags(), '--json', 'auth', 'status'], { timeoutMs: 4000 });
   if (!res.ok) {
     return { signedIn: false, error: extractErrorMessage(res) };
   }
@@ -188,8 +212,27 @@ export function checkAuthStatus(bin) {
   };
 }
 
+export function authLogin(bin, { noBrowser = true, noWait = true, timeoutMs = 15000 } = {}) {
+  const args = ['auth', 'login'];
+  if (noBrowser) args.push('--no-browser');
+  if (noWait) args.push('--no-wait');
+  return runDeltaJson(bin, args, { timeoutMs });
+}
+
+export function authWait(bin, loginId, timeoutMs = 30000) {
+  return runDeltaJson(bin, ['auth', 'wait', String(loginId)], { timeoutMs });
+}
+
+export function authCancel(bin, loginId, timeoutMs = 8000) {
+  return runDeltaJson(bin, ['auth', 'cancel', String(loginId)], { timeoutMs });
+}
+
+export function authLogout(bin, timeoutMs = 8000) {
+  return runDeltaJson(bin, ['auth', 'logout'], { timeoutMs });
+}
+
 export function listOrganizations(bin) {
-  const res = runCommandSync(bin, ['--json', 'org', 'list'], { timeoutMs: 4000 });
+  const res = runCommandSync(bin, [...globalDeltaFlags(), '--json', 'org', 'list'], { timeoutMs: 4000 });
   if (!res.ok) {
     return { ok: false, organizations: [], error: extractErrorMessage(res) };
   }
@@ -219,6 +262,10 @@ export function inviteToOrganization(bin, emails, orgId) {
   return runDeltaJson(bin, args, { timeoutMs: 10000 });
 }
 
+export function registerIntegration(bin, integration = 'claude-code') {
+  return runDeltaJson(bin, ['integration', 'register', integration], { timeoutMs: 6000 });
+}
+
 export function openInDelta(bin, pathOrUrl) {
   const args = ['open'];
   if (pathOrUrl) args.push(pathOrUrl);
@@ -229,11 +276,19 @@ export function checkDeltaUpdate(bin) {
   return runDeltaJson(bin, ['update', '--check'], { timeoutMs: 10000 });
 }
 
+export function installDeltaUpdate(bin) {
+  return runDeltaJson(bin, ['update'], { timeoutMs: 60000 });
+}
+
 export function searchDeltaMcpTools(bin, query, { server } = {}) {
   const args = ['mcp', 'search'];
   if (server) args.push('--server', server);
   args.push(query);
   return runDeltaJson(bin, args, { timeoutMs: 8000 });
+}
+
+export function getGpuiState(bin) {
+  return runDeltaJson(bin, ['gpui-state'], { timeoutMs: 6000 });
 }
 
 /* ============================================================================
@@ -249,6 +304,9 @@ export function createOrReuseThread(bin, {
   childName,
   sharedWorktrees = false,
   isolatedWorktrees = false,
+  forkAfter,
+  forkExternalId,
+  noWorktrees = false,
   prompt,
   title,
   model,
@@ -256,7 +314,7 @@ export function createOrReuseThread(bin, {
   fromThread,
   timeoutMs = 8000,
 }) {
-  const args = ['--json', 'thread', 'create'];
+  const args = [...globalDeltaFlags(), '--json', 'thread', 'create'];
   if (source && externalId) {
     // Delta CLI forbids combining `--source` with `--title`; producer titles are set via `session_info_update`.
     args.push('--source', source, '--external-id', externalId);
@@ -270,7 +328,10 @@ export function createOrReuseThread(bin, {
   if (parentThreadId) {
     args.push('--parent', parentThreadId);
     if (childName) args.push('--name', childName);
-    if (sharedWorktrees) args.push('--shared-worktrees');
+    if (forkAfter) args.push('--fork-after', forkAfter);
+    if (forkExternalId) args.push('--fork-external-id', forkExternalId);
+    if (noWorktrees) args.push('--no-worktrees');
+    else if (sharedWorktrees) args.push('--shared-worktrees');
     else if (isolatedWorktrees) args.push('--isolated-worktrees');
   } else {
     if (organization) args.push('--organization', organization);
@@ -299,7 +360,7 @@ export function getThreadStatus(bin, {
   externalId,
   timeoutMs = 5000,
 }) {
-  const args = ['--json', 'thread', 'status', threadId, '--source', source, '--external-id', externalId];
+  const args = [...globalDeltaFlags(), '--json', 'thread', 'status', threadId, '--source', source, '--external-id', externalId];
   const res = runCommandSync(bin, args, { timeoutMs });
   if (!res.ok) {
     return { ok: false, error: extractErrorMessage(res) };
@@ -371,6 +432,7 @@ export function appendThreadRecords(bin, {
   for (const batch of batches) {
     const input = batch.map((b) => b.line).join('');
     const args = [
+      ...globalDeltaFlags(),
       '--json',
       'thread',
       'append',
@@ -437,8 +499,99 @@ export function threadCaptureStop(bin, { threadId, source = DEFAULT_SOURCE, exte
   return runDeltaJson(bin, args, { timeoutMs });
 }
 
+/**
+ * Subscribe read-only to a Delta thread for a bounded duration or event count.
+ */
+export function watchThreadSnapshot(bin, threadId, {
+  source,
+  externalId,
+  participate,
+  maxEvents = 25,
+  timeoutMs = 3000,
+  env = process.env,
+} = {}) {
+  return new Promise((resolve) => {
+    const args = [...globalDeltaFlags(env), '--json', 'thread', 'watch'];
+    if (source) args.push('--source', source);
+    if (externalId) args.push('--external-id', externalId);
+    if (participate) args.push('--participate', participate);
+    args.push(String(threadId));
+
+    const isWinBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(bin);
+    const execBin = isWinBatch ? (process.env.ComSpec || 'cmd.exe') : bin;
+    const execArgs = isWinBatch ? ['/d', '/c', bin, ...args] : args;
+
+    const events = [];
+    let stderr = '';
+    let buffer = '';
+    let settled = false;
+    let timedOut = false;
+
+    const child = spawn(execBin, execArgs, {
+      env,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (buffer.trim()) {
+        try { events.push(JSON.parse(buffer.trim())); } catch { /* ignore partial */ }
+      }
+      const ok = events.length > 0 || timedOut || code === 0;
+      resolve({
+        ok,
+        threadId,
+        eventCount: events.length,
+        timedOut,
+        events,
+        error: ok ? null : (stderr.trim() || `watch exited with code ${code}`),
+      });
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill(); } catch { /* ignore */ }
+      finish(0);
+    }, Math.max(200, Math.min(timeoutMs, 30000)));
+
+    child.stdout.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          events.push(JSON.parse(trimmed));
+          if (events.length >= maxEvents) {
+            try { child.kill(); } catch { /* ignore */ }
+            finish(0);
+            return;
+          }
+        } catch {
+          // ignore non-JSON line
+        }
+      }
+    });
+
+    child.stderr.on('data', (chunk) => {
+      stderr = (stderr + chunk.toString('utf8')).slice(-4000);
+    });
+
+    child.on('error', (err) => {
+      stderr += String(err.message || err);
+      finish(-1);
+    });
+
+    child.on('close', (code) => finish(code));
+  });
+}
+
 /* ============================================================================
- * Threads: Discovery, Sharing, Collaboration & Orchestration
+ * Threads: Discovery, Sharing, Collaboration, Import & Debug Inspection
  * ========================================================================== */
 
 export function listThreads(bin, { limit = 20, subagents = false, timeoutMs = 6000 } = {}) {
@@ -458,12 +611,14 @@ export function listThreads(bin, { limit = 20, subagents = false, timeoutMs = 60
   return res;
 }
 
-export function showThread(bin, threadId, { format = 'summarize', messages, timeoutMs = 8000 } = {}) {
-  const args = ['thread', 'show', '--format', format];
-  if (messages && format === 'messages') args.push('--messages', String(messages));
-  if (Array.isArray(threadId)) args.push(...threadId);
+export function showThread(bin, threadId, { format = 'summarize', messages, current = false, env, timeoutMs = 8000 } = {}) {
+  const effectiveFormat = current ? 'highlights' : format;
+  const args = ['thread', 'show', '--format', effectiveFormat];
+  if (messages && effectiveFormat === 'messages') args.push('--messages', String(messages));
+  if (current) args.push('--current');
+  if (Array.isArray(threadId)) args.push(...threadId.map(String));
   else if (threadId) args.push(String(threadId));
-  return runDeltaJson(bin, args, { timeoutMs });
+  return runDeltaJson(bin, args, { env, timeoutMs });
 }
 
 export function searchThreads(bin, query, { local = false, subagents = false, similarTo, limit, timeoutMs = 10000 } = {}) {
@@ -505,7 +660,17 @@ export function inviteToThread(bin, threadId, emails, timeoutMs = 10000) {
   return runDeltaJson(bin, ['thread', 'invite', threadId, ...emails], { timeoutMs });
 }
 
-export function forkThread(bin, threadId, { name, subthread = false, sharedWorktrees = false, atVersion, fromVersion, atAnchor, revertToAnchor = false, timeoutMs = 10000 } = {}) {
+export function forkThread(bin, threadId, {
+  name,
+  subthread = false,
+  sharedWorktrees = false,
+  atVersion,
+  fromVersion,
+  atAnchor,
+  revertToAnchor = false,
+  revertNotice,
+  timeoutMs = 10000,
+} = {}) {
   const args = ['thread', 'fork'];
   if (name) args.push('--name', name);
   if (subthread) args.push('--subthread');
@@ -514,6 +679,7 @@ export function forkThread(bin, threadId, { name, subthread = false, sharedWorkt
   if (fromVersion) args.push('--from-version', fromVersion);
   if (atAnchor) args.push('--at-anchor', atAnchor);
   if (revertToAnchor) args.push('--revert-to-anchor');
+  if (revertNotice === 'record' || revertNotice === 'omit') args.push('--revert-notice', revertNotice);
   args.push(threadId);
   return runDeltaJson(bin, args, { timeoutMs });
 }
@@ -557,6 +723,28 @@ export function sendThreadMessage(bin, targetThread, message, { fromThread, time
 
 export function mergeThreadWorktrees(bin, sourceThread, destinationThread, timeoutMs = 12000) {
   return runDeltaJson(bin, ['thread', 'merge', '--into', destinationThread, sourceThread], { timeoutMs });
+}
+
+export function importThreads(bin, source = 'conductor', { dryRun = true, timeoutMs = 20000 } = {}) {
+  const args = ['thread', 'import'];
+  if (dryRun) args.push('--dry-run');
+  args.push(source);
+  return runDeltaJsonLines(bin, args, { timeoutMs });
+}
+
+export function inspectThread(bin, threadId, timeoutMs = 8000) {
+  return runDeltaJson(bin, ['thread', 'inspect', String(threadId)], { timeoutMs });
+}
+
+export function getThreadRequest(bin, threadId, timeoutMs = 8000) {
+  return runDeltaJson(bin, ['thread', 'request', String(threadId)], { timeoutMs });
+}
+
+export function getThreadData(bin, threadId, { stub, timeoutMs = 8000 } = {}) {
+  const args = ['thread', 'data'];
+  if (stub) args.push('--stub', stub);
+  if (threadId) args.push(String(threadId));
+  return runDeltaJson(bin, args, { timeoutMs });
 }
 
 /* ============================================================================
@@ -636,20 +824,58 @@ export function addUntrackedPaths(bin, paths, { force = false, cwd, timeoutMs = 
   return runDeltaJson(bin, args, { cwd, timeoutMs });
 }
 
+function sameDir(a, b) {
+  if (!a || !b) return false;
+  return path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+}
+
+/**
+ * Reuse an existing local worktree already bound to `repoRoot` when unique,
+ * otherwise create a new worktree and attach it to `threadId`.
+ */
 export function createAndAttachWorktree(bin, { threadId, repoRoot, timeoutMs = 5000 }) {
   if (!repoRoot || !hasGitCommits(repoRoot)) {
     return { ok: false, skipped: true, reason: 'Repository has no HEAD commit yet' };
   }
-  const created = createWorktree(bin, repoRoot, { timeoutMs });
-  if (!created.ok) return created;
-  const reference = created.data?.reference || created.data?.worktree_id;
-  if (!reference) {
-    return { ok: false, error: 'worktree create did not return a reference' };
+
+  // 1. If this thread already has a worktree attached, reuse it idempotently.
+  const threadListed = listWorktrees(bin, { threadId, timeoutMs });
+  if (threadListed.ok && Array.isArray(threadListed.data?.worktrees) && threadListed.data.worktrees.length > 0) {
+    const existing = threadListed.data.worktrees[0];
+    if (existing?.reference) {
+      return { ok: true, reused: true, alreadyAttached: true, reference: existing.reference, raw: existing };
+    }
   }
+
+  // 2. Reuse a mounted/adopted worktree already bound to this exact local checkout directory.
+  let reference = null;
+  let reused = false;
+  const listed = listWorktrees(bin, { timeoutMs });
+  if (listed.ok && Array.isArray(listed.data?.worktrees)) {
+    const matches = listed.data.worktrees.filter((wt) =>
+      Array.isArray(wt.directories) && wt.directories.some((d) => sameDir(d, repoRoot)),
+    );
+    if (matches.length === 1 && matches[0]?.reference) {
+      reference = matches[0].reference;
+      reused = true;
+    }
+  }
+
+  // 3. Otherwise create a fresh worktree snapshot and attach it to this thread.
+  if (!reference) {
+    const created = createWorktree(bin, repoRoot, { timeoutMs });
+    if (!created.ok) return created;
+    reference = created.data?.reference || created.data?.worktree_id;
+    if (!reference) {
+      return { ok: false, error: 'worktree create did not return a reference' };
+    }
+  }
+
   const attached = attachWorktree(bin, reference, threadId, timeoutMs);
   if (!attached.ok) return attached;
   return {
     ok: true,
+    reused,
     reference: attached.data?.reference || reference,
     raw: attached.data,
   };
@@ -661,12 +887,19 @@ export function createAndAttachWorktree(bin, { threadId, repoRoot, timeoutMs = 5
 
 export function blameFile(bin, filePath, { cwd, repository, revision, lines, jsonVersion, timeoutMs = 8000 } = {}) {
   const jsonFlag = jsonVersion ? `--json=${jsonVersion}` : '--json';
-  const args = [jsonFlag, 'blame'];
+  const args = [...globalDeltaFlags(), jsonFlag, 'blame'];
   if (repository) args.push('--repository', repository);
   if (revision) args.push('--revision', revision);
   if (lines) args.push('-L', String(lines));
   if (filePath) args.push(filePath);
   const res = runCommandSync(bin, args, { cwd, timeoutMs });
+  if (!res.ok) return { ok: false, error: extractErrorMessage(res) };
+  return { ok: true, data: parseSingleJson(res.stdout) };
+}
+
+export function blameSchema(bin, { jsonVersion, timeoutMs = 5000 } = {}) {
+  const flag = jsonVersion ? `--json-schema=${jsonVersion}` : '--json-schema';
+  const res = runCommandSync(bin, ['blame', flag], { timeoutMs });
   if (!res.ok) return { ok: false, error: extractErrorMessage(res) };
   return { ok: true, data: parseSingleJson(res.stdout) };
 }
@@ -701,14 +934,15 @@ export function showNote(bin, noteId, { repository, cwd, timeoutMs = 6000 } = {}
   return runDeltaJson(bin, args, { cwd, timeoutMs });
 }
 
-export function addNote(bin, { file, kind, text, lines = [], repository, revision, cwd, timeoutMs = 6000 }) {
+export function addNote(bin, { file, kind, text, payloadFile, lines = [], repository, revision, cwd, timeoutMs = 6000 }) {
   const args = ['note', 'add', '--kind', kind];
   if (repository) args.push('--repository', repository);
   if (revision) args.push('--revision', revision);
   for (const range of (Array.isArray(lines) ? lines : (lines ? [lines] : []))) {
     args.push('-L', String(range));
   }
-  if (text !== undefined) args.push('--text', String(text));
+  if (payloadFile) args.push('--payload-file', String(payloadFile));
+  else if (text !== undefined) args.push('--text', String(text));
   args.push(file);
   return runDeltaJson(bin, args, { cwd, timeoutMs });
 }
@@ -718,4 +952,64 @@ export function removeNote(bin, noteId, { repository, cwd, timeoutMs = 6000 } = 
   if (repository) args.push('--repository', repository);
   args.push(String(noteId));
   return runDeltaJson(bin, args, { cwd, timeoutMs });
+}
+
+/* ============================================================================
+ * Local DeltaDB Storage Diagnostics (`delta db`)
+ * ========================================================================== */
+
+function dbArgs(sub, extra = [], database) {
+  const args = ['db'];
+  if (database) args.push('--database', database);
+  args.push(sub, ...extra);
+  return args;
+}
+
+export function dbUsers(bin, { database, env = process.env, timeoutMs = 6000 } = {}) {
+  // `delta db users` explicitly rejects `--json` in Delta 0.31.x and prints human-readable rows.
+  const args = [...globalDeltaFlags(env), ...dbArgs('users', [], database)];
+  const res = runCommandSync(bin, args, { env, timeoutMs });
+  if (!res.ok) return { ok: false, error: extractErrorMessage(res), raw: res.stdout || res.stderr };
+  const trimmed = res.stdout.trim();
+  const parsed = parseSingleJson(trimmed);
+  if (parsed && typeof parsed === 'object') {
+    return { ok: true, data: parsed };
+  }
+  const users = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const m = line.match(/^(\S+)(\s+\(current\))?\s{2,}(.+?)\s{2,}modified\s+(.+)$/i);
+      if (!m) return { raw: line };
+      return {
+        userId: m[1],
+        current: Boolean(m[2]),
+        size: m[3].trim(),
+        modifiedAt: m[4].trim(),
+      };
+    });
+  return { ok: true, users, output: trimmed };
+}
+
+export function dbStats(bin, { database, timeoutMs = 15000 } = {}) {
+  return runDeltaJson(bin, dbArgs('stats', [], database), { timeoutMs });
+}
+
+export function dbAttribute(bin, { database, timeoutMs = 15000 } = {}) {
+  return runDeltaJson(bin, dbArgs('attribute', [], database), { timeoutMs });
+}
+
+export function dbWorktreeFiles(bin, { top = 100, digests = false, database, timeoutMs = 20000 } = {}) {
+  const extra = ['--top', String(top)];
+  if (digests) extra.push('--digests');
+  return runDeltaJson(bin, dbArgs('worktree-files', extra, database), { timeoutMs });
+}
+
+export function dbNode(bin, nodeId, { database, timeoutMs = 8000 } = {}) {
+  return runDeltaJson(bin, dbArgs('node', [String(nodeId)], database), { timeoutMs });
+}
+
+export function dbRoot(bin, rootId, { database, timeoutMs = 8000 } = {}) {
+  return runDeltaJson(bin, dbArgs('root', [String(rootId)], database), { timeoutMs });
 }

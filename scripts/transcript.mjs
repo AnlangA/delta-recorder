@@ -822,15 +822,17 @@ export function buildSummaryEnvelope(sequence, turnSequence, { title, userText, 
     1800,
   );
 
-  // Extract concise unique keywords from title + touched file basenames.
+  // Extract concise unique keywords from title + touched file basenames (skip raw URLs & noise tokens).
   const keywordSet = new Set();
+  const stopWords = new Set(['https', 'http', 'www', 'com', 'org', 'net', 'edit', 'gid', 'docs', 'google']);
   for (const f of touchedFiles.slice(-8)) {
     const base = path.basename(f);
     if (base && Buffer.byteLength(base, 'utf8') <= 80) keywordSet.add(base);
   }
-  for (const token of `${generatedTitle} ${cleanUser.slice(0, 200)}`.split(/[\s,.;:/\\()[\]{}"'`]+/)) {
+  const strippedPrompt = cleanUser.replace(/https?:\/\/\S+/gi, ' ').trim();
+  for (const token of `${generatedTitle} ${strippedPrompt.slice(0, 200)}`.split(/[\s,.;:/\\()[\]{}"'`?!]+/)) {
     const t = token.trim();
-    if (t.length >= 2 && Buffer.byteLength(t, 'utf8') <= 60) {
+    if (t.length >= 2 && !stopWords.has(t.toLowerCase()) && Buffer.byteLength(t, 'utf8') <= 60) {
       keywordSet.add(t);
       if (keywordSet.size >= 14) break;
     }
@@ -846,7 +848,7 @@ export function buildSummaryEnvelope(sequence, turnSequence, { title, userText, 
         generatedTitle,
         summary: summaryText || generatedTitle,
         keywords: Array.from(keywordSet).slice(0, 16),
-        intents: cleanUser ? [cleanUser.slice(0, 90)] : [],
+        intents: strippedPrompt ? [strippedPrompt.slice(0, 90)] : (cleanUser ? [cleanUser.slice(0, 90)] : []),
       },
       sourceVersion,
     },

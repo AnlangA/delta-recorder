@@ -9,7 +9,12 @@ import {
   archiveThread,
   askThreads,
   attachWorktree,
+  authCancel,
+  authLogin,
+  authLogout,
+  authWait,
   blameFile,
+  blameSchema,
   checkAuthStatus,
   checkContract,
   checkDeltaUpdate,
@@ -17,6 +22,12 @@ import {
   createOrReuseThread,
   createWorktree,
   currentOrganization,
+  dbAttribute,
+  dbNode,
+  dbRoot,
+  dbStats,
+  dbUsers,
+  dbWorktreeFiles,
   deleteThread,
   detachWorktree,
   diffWorktree,
@@ -24,8 +35,14 @@ import {
   findDeltaBinary,
   forkThread,
   getDeltaVersion,
+  getGpuiState,
+  getThreadData,
+  getThreadRequest,
   getThreadStatus,
   getThreadTree,
+  importThreads,
+  inspectThread,
+  installDeltaUpdate,
   inviteToOrganization,
   inviteToThread,
   listNoteKinds,
@@ -37,6 +54,7 @@ import {
   mergeWorktree,
   mountWorktree,
   openInDelta,
+  registerIntegration,
   removeNote,
   searchDeltaMcpTools,
   searchThreads,
@@ -48,6 +66,8 @@ import {
   stopThread,
   switchOrganization,
   syncThreads,
+  threadCaptureStart,
+  threadCaptureStop,
   unarchiveThread,
   unshareThread,
 } from './delta-cli.mjs';
@@ -111,6 +131,24 @@ export function resolveTargetSession(dataDir, conversationId) {
 }
 
 /**
+ * Compact a session state for status reporting (avoids spilling hundreds of tool-call entries).
+ */
+export function summarizeSessionState(session, verbose = false) {
+  if (!session) return null;
+  if (verbose) return session;
+  const { recordedToolCalls, recordedUserSteps, lastTurnAgentText, touchedFiles, ...rest } = session;
+  const files = Array.isArray(touchedFiles) ? touchedFiles : [];
+  return {
+    ...rest,
+    lastTurnAgentPreview: lastTurnAgentText ? `${String(lastTurnAgentText).slice(0, 140)}${String(lastTurnAgentText).length > 140 ? '…' : ''}` : '',
+    touchedFileCount: files.length,
+    recentTouchedFiles: files.slice(-5),
+    recordedToolCallCount: Object.keys(recordedToolCalls || {}).length,
+    recordedUserStepCount: Array.isArray(recordedUserSteps) ? recordedUserSteps.length : 0,
+  };
+}
+
+/**
  * Attach any local file (image, audio, PDF, CSV, XLSX, DOCX, text/code), URL resource link,
  * custom notice, or title rename directly into a recorded Delta thread.
  */
@@ -144,7 +182,6 @@ export function attachContentToThread({
     if (!ok) return { ok: false, error: targetSession.lastError || 'Failed to bind Delta thread' };
   }
 
-  // Refresh frontier from Delta so external attachments never conflict on sequence numbers.
   const status = getThreadStatus(deltaBin, {
     threadId: targetSession.threadId,
     source: config.source,
@@ -243,7 +280,7 @@ export function runManageCommand(argv, env = process.env) {
   const dataDir = resolveDataDir({ env, artifactDirectoryPath: flags['artifact-dir'] });
   const deltaBin = findDeltaBinary(env);
 
-  /* ---- Recorder Controls (work even if delta binary is not yet installed) ---- */
+  /* ---- Recorder Controls ---- */
   if (cmd === 'pause') {
     if (flags.conversation) {
       const session = loadSessionState(dataDir, flags.conversation);
@@ -268,7 +305,7 @@ export function runManageCommand(argv, env = process.env) {
 
   if (cmd === 'config') {
     const patch = {};
-    for (const boolKey of ['paused', 'autoAttachWorktree', 'recordThinking', 'recordToolOutput', 'recordImages', 'recordFiles', 'recordDiffs', 'recordSummaries', 'recordToolMedia']) {
+    for (const boolKey of ['paused', 'autoAttachWorktree', 'recordThinking', 'recordToolOutput', 'recordImages', 'recordFiles', 'recordDiffs', 'recordSummaries', 'recordToolMedia', 'captureEdits']) {
       if (flags[boolKey] !== undefined) patch[boolKey] = asBool(flags[boolKey]);
     }
     if (flags.organization !== undefined) patch.organization = flags.organization === 'null' ? null : String(flags.organization);
@@ -281,6 +318,7 @@ export function runManageCommand(argv, env = process.env) {
     const config = loadConfig(dataDir);
     const sessions = listSessionStates(dataDir);
     const active = flags.conversation ? loadSessionState(dataDir, flags.conversation) : (sessions[0] || null);
+    const verbose = asBool(flags.verbose);
     const cli = {
       found: Boolean(deltaBin),
       path: deltaBin,
@@ -316,11 +354,11 @@ export function runManageCommand(argv, env = process.env) {
       dataDir,
       config,
       cli,
-      activeSession: active,
+      activeSession: summarizeSessionState(active, verbose),
       liveThread,
       liveThreadError,
       totalRecordedSessions: sessions.length,
-      recentLogs: readRecentLogs(dataDir, 15),
+      recentLogs: readRecentLogs(dataDir, verbose ? 15 : 8),
     };
   }
 
@@ -367,7 +405,7 @@ export function runManageCommand(argv, env = process.env) {
 
   /* ---- Sharing ---- */
   if (cmd === 'share' || cmd === 'unshare' || cmd === 'invite') {
-    let threadId = flags.thread || resolveTargetSession(dataDir, flags.conversation)?.threadId || null;
+    const threadId = flags.thread || resolveTargetSession(dataDir, flags.conversation)?.threadId || null;
     if (!threadId) {
       return { ok: false, error: 'No recorded Delta thread found for this session. Pass --thread <id> or --conversation <id>.' };
     }
@@ -415,11 +453,21 @@ export function runManageCommand(argv, env = process.env) {
   }
 
   if (cmd === 'show') {
-    const threadId = positional[1] || resolveTargetSession(dataDir, flags.conversation)?.threadId;
-    if (!threadId) return { ok: false, error: 'Usage: manage.mjs show <thread-id> [--format summarize|prose|full|messages|highlights|comments]' };
-    return showThread(deltaBin, threadId, {
-      format: typeof flags.format === 'string' ? flags.format : 'summarize',
+    const tids = positional.slice(1);
+    const useCurrent = asBool(flags.current);
+    const activeTid = resolveTargetSession(dataDir, flags.conversation)?.threadId;
+    const target = useCurrent ? undefined : (tids.length > 0 ? tids : activeTid);
+    if (!target && !useCurrent) {
+      return { ok: false, error: 'Usage: manage.mjs show <thread-id...> [--format summarize|prose|full|messages|highlights|comments]' };
+    }
+    const showEnv = useCurrent && !env.DELTA_CURRENT_THREAD_ID && activeTid
+      ? { ...env, DELTA_CURRENT_THREAD_ID: activeTid }
+      : env;
+    return showThread(deltaBin, target, {
+      format: useCurrent ? 'highlights' : (typeof flags.format === 'string' ? flags.format : 'summarize'),
       messages: flags.messages,
+      current: useCurrent,
+      env: showEnv,
     });
   }
 
@@ -445,7 +493,16 @@ export function runManageCommand(argv, env = process.env) {
         childName: flags.name,
         sharedWorktrees: asBool(flags['shared-worktrees']),
         isolatedWorktrees: asBool(flags['isolated-worktrees']),
+        forkAfter: flags['fork-after'],
+        forkExternalId: flags['fork-external-id'],
+        noWorktrees: asBool(flags['no-worktrees']),
       });
+    }
+    if (sub === 'status') {
+      const session = resolveTargetSession(dataDir, flags.conversation);
+      const extId = flags['external-id'] || session?.conversationId;
+      if (!tid || !extId) return { ok: false, error: 'Usage: manage.mjs thread status <thread-id> --external-id <id> [--source antigravity]' };
+      return getThreadStatus(deltaBin, { threadId: tid, source: flags.source || 'antigravity', externalId: extId });
     }
     if (sub === 'fork') {
       if (!tid) return { ok: false, error: 'Usage: manage.mjs thread fork <thread-id> [--name <name>] [--subthread]' };
@@ -457,6 +514,7 @@ export function runManageCommand(argv, env = process.env) {
         fromVersion: flags['from-version'],
         atAnchor: flags['at-anchor'],
         revertToAnchor: asBool(flags['revert-to-anchor']),
+        revertNotice: flags['revert-notice'],
       });
     }
     if (sub === 'sync') return syncThreads(deltaBin, positional.slice(2).length ? positional.slice(2) : [tid]);
@@ -473,6 +531,37 @@ export function runManageCommand(argv, env = process.env) {
     if (sub === 'merge') {
       if (!tid || !flags.into) return { ok: false, error: 'Usage: manage.mjs thread merge <source-thread> --into <dest-thread>' };
       return mergeThreadWorktrees(deltaBin, tid, flags.into);
+    }
+    if (sub === 'import') {
+      return importThreads(deltaBin, positional[2] || 'conductor', { dryRun: flags['dry-run'] !== 'false' && asBool(flags['dry-run']) });
+    }
+    if (sub === 'inspect') return tid ? inspectThread(deltaBin, tid) : { ok: false, error: 'Missing thread id' };
+    if (sub === 'request') return tid ? getThreadRequest(deltaBin, tid) : { ok: false, error: 'Missing thread id' };
+    if (sub === 'data') return getThreadData(deltaBin, tid, { stub: flags.stub });
+    if (sub === 'capture-start') {
+      const session = resolveTargetSession(dataDir, flags.conversation);
+      const extId = flags['external-id'] || session?.conversationId;
+      if (!tid || !extId || !flags['tool-call-id']) return { ok: false, error: 'Missing threadId, --external-id, or --tool-call-id' };
+      return threadCaptureStart(deltaBin, {
+        threadId: tid,
+        source: flags.source || 'antigravity',
+        externalId: extId,
+        toolCallId: flags['tool-call-id'],
+        startedAtMs: flags['started-at'] ? Number(flags['started-at']) : undefined,
+        ownerPid: flags['owner-pid'] ? Number(flags['owner-pid']) : undefined,
+      });
+    }
+    if (sub === 'capture-stop') {
+      const session = resolveTargetSession(dataDir, flags.conversation);
+      const extId = flags['external-id'] || session?.conversationId;
+      if (!tid || !extId || !flags['tool-call-id']) return { ok: false, error: 'Missing threadId, --external-id, or --tool-call-id' };
+      return threadCaptureStop(deltaBin, {
+        threadId: tid,
+        source: flags.source || 'antigravity',
+        externalId: extId,
+        toolCallId: flags['tool-call-id'],
+        endedAtMs: flags['ended-at'] ? Number(flags['ended-at']) : undefined,
+      });
     }
     return { ok: false, error: `Unknown thread subcommand: ${sub}` };
   }
@@ -542,10 +631,10 @@ export function runManageCommand(argv, env = process.env) {
     }
     if (sub === 'add') {
       const file = positional[2] || flags.file;
-      if (!file || !flags.kind || flags.text === undefined) {
-        return { ok: false, error: 'Usage: manage.mjs note add <file> --kind <kind> --text <text> [--lines START,END]' };
+      if (!file || !flags.kind || (flags.text === undefined && !flags['payload-file'])) {
+        return { ok: false, error: 'Usage: manage.mjs note add <file> --kind <kind> (--text <text> | --payload-file <path>) [--lines START,END]' };
       }
-      return addNote(deltaBin, { ...opts, file, kind: flags.kind, text: flags.text, lines: asArray(flags.lines), revision: flags.revision });
+      return addNote(deltaBin, { ...opts, file, kind: flags.kind, text: flags.text, payloadFile: flags['payload-file'], lines: asArray(flags.lines), revision: flags.revision });
     }
     if (sub === 'remove') {
       const id = positional[2] || flags.id;
@@ -556,8 +645,11 @@ export function runManageCommand(argv, env = process.env) {
   }
 
   if (cmd === 'blame') {
+    if (asBool(flags.schema)) {
+      return blameSchema(deltaBin, { jsonVersion: flags['json-version'] });
+    }
     const filePath = positional[1];
-    if (!filePath) return { ok: false, error: 'Usage: manage.mjs blame <file-path> [--cwd <dir>] [--lines START,END] [--revision <rev>]' };
+    if (!filePath) return { ok: false, error: 'Usage: manage.mjs blame <file-path> [--cwd <dir>] [--lines START,END] [--revision <rev>] [--schema]' };
     return blameFile(deltaBin, filePath, {
       cwd: flags.cwd || process.cwd(),
       repository: flags.repository,
@@ -572,7 +664,16 @@ export function runManageCommand(argv, env = process.env) {
     return aliasCommit(deltaBin, { from: flags.from, to: flags.to, repository: flags.repository, cwd: flags.cwd || process.cwd() });
   }
 
-  /* ---- Organizations, App Open, Update Check & Delta MCP Search ---- */
+  /* ---- Auth, Organizations, Integrations, App, Updates & DB Diagnostics ---- */
+  if (cmd === 'auth') {
+    if (sub === 'status' || !sub) return { ok: true, ...checkAuthStatus(deltaBin) };
+    if (sub === 'login') return authLogin(deltaBin, { noBrowser: flags['no-browser'] !== 'false', noWait: flags['no-wait'] !== 'false' });
+    if (sub === 'wait') return positional[2] ? authWait(deltaBin, positional[2]) : { ok: false, error: 'Missing login_id' };
+    if (sub === 'cancel') return positional[2] ? authCancel(deltaBin, positional[2]) : { ok: false, error: 'Missing login_id' };
+    if (sub === 'logout') return authLogout(deltaBin);
+    return { ok: false, error: `Unknown auth subcommand: ${sub}` };
+  }
+
   if (cmd === 'org') {
     if (sub === 'list') return listOrganizations(deltaBin);
     if (sub === 'current') return currentOrganization(deltaBin);
@@ -585,12 +686,30 @@ export function runManageCommand(argv, env = process.env) {
     return { ok: false, error: `Unknown org subcommand: ${sub}` };
   }
 
+  if (cmd === 'integration') {
+    if (sub === 'register') return registerIntegration(deltaBin, positional[2] || 'claude-code');
+    return { ok: false, error: `Unknown integration subcommand: ${sub}` };
+  }
+
   if (cmd === 'open') return openInDelta(deltaBin, positional[1]);
   if (cmd === 'update-check') return checkDeltaUpdate(deltaBin);
+  if (cmd === 'update') return installDeltaUpdate(deltaBin);
+  if (cmd === 'gpui-state') return getGpuiState(deltaBin);
   if (cmd === 'mcp-search') {
     const query = positional.slice(1).join(' ').trim();
     if (!query) return { ok: false, error: 'Usage: manage.mjs mcp-search <query> [--server <server>]' };
     return searchDeltaMcpTools(deltaBin, query, { server: flags.server });
+  }
+
+  if (cmd === 'db') {
+    const dbOpt = { database: flags.database };
+    if (sub === 'users') return dbUsers(deltaBin, dbOpt);
+    if (sub === 'stats') return dbStats(deltaBin, dbOpt);
+    if (sub === 'attribute') return dbAttribute(deltaBin, dbOpt);
+    if (sub === 'worktree-files') return dbWorktreeFiles(deltaBin, { ...dbOpt, top: flags.top ? Number(flags.top) : 100, digests: asBool(flags.digests) });
+    if (sub === 'node') return positional[2] ? dbNode(deltaBin, positional[2], dbOpt) : { ok: false, error: 'Missing node id' };
+    if (sub === 'root') return positional[2] ? dbRoot(deltaBin, positional[2], dbOpt) : { ok: false, error: 'Missing root id' };
+    return { ok: false, error: `Unknown db subcommand: ${sub}` };
   }
 
   return { ok: false, error: `Unknown command: ${cmd}` };

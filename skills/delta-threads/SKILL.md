@@ -29,6 +29,7 @@ Prefer the bundled `delta-recorder_delta` MCP server tools (`delta_thread_list`,
    - MCP: `delta_thread_show` (`threadId`, `format`: `summarize` | `prose` | `full` | `messages` | `highlights` | `comments`, `messages`: `"1-10"`).
    - MCP: `delta_thread_tree` (`threadId`, `cursor`).
 
-5. **Lifecycle & inter-thread operations**:
-   - MCP: `delta_thread_manage` supports `create`, `fork` (`name`, `subthread`, `sharedWorktrees`), `sync`, `archive`, `unarchive`, `stop`, `discard` (`force`), `delete` (`force`), `send` (`message`, `fromThreadId`), and `merge` (`intoThreadId`).
+5. **Lifecycle, import, live watch & debug inspection**:
+   - MCP `delta_thread_manage`: `create` (supports `forkAfter`, `forkExternalId`, `noWorktrees`), `status`, `fork` (supports `name`, `subthread`, `sharedWorktrees`, `atVersion`, `fromVersion`, `atAnchor`, `revertToAnchor`, `revertNotice`), `sync`, `archive`, `unarchive`, `stop`, `discard` (`force`), `delete` (`force`), `send` (`message`, `fromThreadId`), `merge` (`intoThreadId`), `import` (Conductor chats, defaults to `dryRun: true`), `inspect`, `request`, `data`, and `capture_start` / `capture_stop`.
+   - MCP `delta_live`: `watch_thread` to capture a bounded JSONL snapshot of live thread events (`maxEvents`, `timeoutMs`).
    - Always confirm before passing `force: true` on `delete` or `discard`.

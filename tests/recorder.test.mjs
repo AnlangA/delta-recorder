@@ -204,6 +204,23 @@ if (args[0] === 'org' && args[1] === 'current') {
   console.log(JSON.stringify({ id: 'org_mock', name: 'Test Org' }));
   process.exit(0);
 }
+if (args[0] === 'blame' && args.some((a) => a.startsWith('--json-schema'))) {
+  console.log(JSON.stringify({ '$schema': 'https://json-schema.org/draft/2020-12/schema', title: 'DeltaBlameV2' }));
+  process.exit(0);
+}
+if (args[0] === 'db' && args[1] === 'users') {
+  console.log(JSON.stringify({ users: [{ id: 'user_mock', current: true }] }));
+  process.exit(0);
+}
+if (args[0] === 'gpui-state') {
+  console.log(JSON.stringify({ windows: 1, platform: process.platform }));
+  process.exit(0);
+}
+if (args[0] === 'thread' && args[1] === 'watch') {
+  console.log(JSON.stringify({ event: 'ready', thread_id: args[args.length - 1] }));
+  console.log(JSON.stringify({ event: 'heartbeat', seq: 1 }));
+  process.exit(0);
+}
 if (args[0] === 'worktree' && args[1] === 'create') {
   const ref = 'wt_' + (store.worktrees.length + 1);
   store.worktrees.push({ ref, repo: args[2] });
@@ -700,40 +717,64 @@ test('buildToolDiffContent synthesizes git_patch diffs and buildSummaryEnvelope 
   assert.ok(summary.summary.threadSummary.keywords.includes('transcript.mjs'));
 });
 
-test('MCP stdio server handles JSON-RPC initialize, tools/list, tools/call, and both framing modes', () => {
+test('MCP stdio server handles JSON-RPC initialize, tools/list, tools/call, compact status, db, live watch, and stdio framing', async () => {
   const tmp = makeTempDir('delta-mcp-');
   try {
     const dataDir = path.join(tmp, 'data');
     const mock = createMockDeltaCli(tmp);
     const env = { ...process.env, DELTA_RECORDER_DATA_DIR: dataDir, DELTA_BIN: mock.bin };
 
-    // 1. Direct JSON-RPC handler checks
-    const init = handleJsonRpcMessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } }, env);
+    // 1. Direct async JSON-RPC handler checks
+    const init = await handleJsonRpcMessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } }, env);
     assert.equal(init.result.protocolVersion, '2025-03-26');
     assert.equal(init.result.serverInfo.name, 'delta-recorder');
 
-    assert.equal(handleJsonRpcMessage({ jsonrpc: '2.0', method: 'notifications/initialized' }, env), null);
+    assert.equal(await handleJsonRpcMessage({ jsonrpc: '2.0', method: 'notifications/initialized' }, env), null);
 
-    const list = handleJsonRpcMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, env);
+    const list = await handleJsonRpcMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, env);
     assert.equal(list.result.tools.length, TOOLS.length);
+    assert.equal(list.result.tools.length, 16);
     assert.ok(list.result.tools.some((t) => t.name === 'delta_attach_file'));
     assert.ok(list.result.tools.some((t) => t.name === 'delta_worktree'));
+    assert.ok(list.result.tools.some((t) => t.name === 'delta_live'));
+    assert.ok(list.result.tools.some((t) => t.name === 'delta_db'));
     assert.ok(list.result.tools.some((t) => t.name === 'delta_note'));
     assert.ok(list.result.tools.some((t) => t.name === 'delta_blame'));
 
-    // Call delta_account org_current & delta_note kinds & delta_attach_file
-    const orgRes = handleJsonRpcMessage({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'delta_account', arguments: { action: 'org_current' } } }, env);
+    // Call delta_account org_current & gpui_state, delta_note kinds, delta_blame schema, delta_db users, delta_live watch_thread
+    const orgRes = await handleJsonRpcMessage({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'delta_account', arguments: { action: 'org_current' } } }, env);
     assert.equal(orgRes.result.isError, false);
     assert.equal(JSON.parse(orgRes.result.content[0].text).data.id, 'org_mock');
 
-    const noteRes = handleJsonRpcMessage({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'delta_note', arguments: { action: 'kinds' } } }, env);
+    const gpuiRes = await handleJsonRpcMessage({ jsonrpc: '2.0', id: 31, method: 'tools/call', params: { name: 'delta_account', arguments: { action: 'gpui_state' } } }, env);
+    assert.equal(gpuiRes.result.isError, false);
+    assert.equal(JSON.parse(gpuiRes.result.content[0].text).data.windows, 1);
+
+    const schemaRes = await handleJsonRpcMessage({ jsonrpc: '2.0', id: 32, method: 'tools/call', params: { name: 'delta_blame', arguments: { action: 'schema', jsonVersion: 'v2' } } }, env);
+    assert.equal(schemaRes.result.isError, false);
+    assert.equal(JSON.parse(schemaRes.result.content[0].text).data.title, 'DeltaBlameV2');
+
+    const dbRes = await handleJsonRpcMessage({ jsonrpc: '2.0', id: 33, method: 'tools/call', params: { name: 'delta_db', arguments: { action: 'users' } } }, env);
+    assert.equal(dbRes.result.isError, false);
+    assert.equal(JSON.parse(dbRes.result.content[0].text).data.users[0].id, 'user_mock');
+
+    const watchRes = await handleJsonRpcMessage({ jsonrpc: '2.0', id: 34, method: 'tools/call', params: { name: 'delta_live', arguments: { action: 'watch_thread', threadId: 'thread_1', maxEvents: 2, timeoutMs: 3000 } } }, env);
+    assert.equal(watchRes.result.isError, false);
+    const watchData = JSON.parse(watchRes.result.content[0].text);
+    assert.equal(watchData.eventCount, 2);
+    assert.equal(watchData.events[0].event, 'ready');
+
+    const runnerStatusRes = await handleJsonRpcMessage({ jsonrpc: '2.0', id: 35, method: 'tools/call', params: { name: 'delta_live', arguments: { action: 'runner_status' } } }, env);
+    assert.equal(JSON.parse(runnerStatusRes.result.content[0].text).running, false);
+
+    const noteRes = await handleJsonRpcMessage({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'delta_note', arguments: { action: 'kinds' } } }, env);
     assert.equal(noteRes.result.isError, false);
     assert.deepEqual(JSON.parse(noteRes.result.content[0].text).data.kinds, ['todo', 'review']);
 
     // Attach a CSV file via MCP delta_attach_file
     const csvPath = path.join(tmp, 'report.csv');
     fs.writeFileSync(csvPath, 'a,b\n1,2\n', 'utf8');
-    const attRes = handleJsonRpcMessage({
+    const attRes = await handleJsonRpcMessage({
       jsonrpc: '2.0',
       id: 5,
       method: 'tools/call',
@@ -743,6 +784,17 @@ test('MCP stdio server handles JSON-RPC initialize, tools/list, tools/call, and 
     const attParsed = JSON.parse(attRes.result.content[0].text);
     assert.equal(attParsed.ok, true);
     assert.deepEqual(attParsed.attachedTypes, ['resource']);
+
+    // Compact delta_status returns counts rather than raw recordedToolCalls map
+    const compactStatus = await handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: { name: 'delta_status', arguments: { conversationId: 'conv-mcp-1' } },
+    }, env);
+    const compactParsed = JSON.parse(compactStatus.result.content[0].text);
+    assert.equal(compactParsed.activeSession.recordedToolCalls, undefined);
+    assert.equal(typeof compactParsed.activeSession.recordedToolCallCount, 'number');
 
     // 2. Real subprocess stdio transport test (newline-delimited JSON)
     const ndjsonIn = [

@@ -1,8 +1,12 @@
 #!/usr/bin/env node
 /**
  * Zero-dependency MCP (Model Context Protocol) stdio server for Zed Delta.
- * Exposes all probed Delta CLI & Delta Recorder capabilities as typed MCP tools.
+ * Exposes 100% of probed Delta CLI & Delta Recorder capabilities — including
+ * long-lived checkout mounts, bounded thread watching, Personal Runner hosting,
+ * and local DeltaDB storage diagnostics.
  */
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -13,20 +17,39 @@ import {
   archiveThread,
   askThreads,
   attachWorktree,
+  authCancel,
+  authLogin,
+  authLogout,
+  authWait,
   blameFile,
+  blameSchema,
   checkAuthStatus,
   checkDeltaUpdate,
   createOrganization,
   createOrReuseThread,
   createWorktree,
   currentOrganization,
+  dbAttribute,
+  dbNode,
+  dbRoot,
+  dbStats,
+  dbUsers,
+  dbWorktreeFiles,
   deleteThread,
   detachWorktree,
   diffWorktree,
   discardThread,
   findDeltaBinary,
   forkThread,
+  getGpuiState,
+  getThreadData,
+  getThreadRequest,
+  getThreadStatus,
   getThreadTree,
+  globalDeltaFlags,
+  importThreads,
+  inspectThread,
+  installDeltaUpdate,
   inviteToOrganization,
   inviteToThread,
   listNoteKinds,
@@ -38,6 +61,7 @@ import {
   mergeWorktree,
   mountWorktree,
   openInDelta,
+  registerIntegration,
   removeNote,
   searchDeltaMcpTools,
   searchThreads,
@@ -49,8 +73,11 @@ import {
   stopThread,
   switchOrganization,
   syncThreads,
+  threadCaptureStart,
+  threadCaptureStop,
   unarchiveThread,
   unshareThread,
+  watchThreadSnapshot,
 } from './delta-cli.mjs';
 import { attachContentToThread, resolveTargetSession, runManageCommand } from './manage.mjs';
 import { handleHookEvent } from './record.mjs';
@@ -58,8 +85,47 @@ import { loadConfig, loadSessionState, resolveDataDir, saveConfig, saveSessionSt
 
 const SERVER_INFO = {
   name: 'delta-recorder',
-  version: '0.3.0',
+  version: '0.4.0',
 };
+
+/**
+ * Managed long-lived child processes owned by this MCP server instance
+ * (live worktree/thread mounts and optional local Personal Runner).
+ */
+const liveMounts = new Map(); // id -> { id, kind, target, directory, pid, startedAt, logs[], child }
+let liveRunner = null; // { name, pid, startedAt, logs[], child }
+
+function spawnManagedDelta(deltaBin, args, env = process.env) {
+  const fullArgs = [...globalDeltaFlags(env), ...args];
+  const isWinBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(deltaBin);
+  const execBin = isWinBatch ? (process.env.ComSpec || 'cmd.exe') : deltaBin;
+  const execArgs = isWinBatch ? ['/d', '/c', deltaBin, ...fullArgs] : fullArgs;
+  return spawn(execBin, execArgs, {
+    env,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
+function appendRingLog(arr, chunk, max = 30) {
+  for (const line of chunk.toString('utf8').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    arr.push(trimmed);
+    if (arr.length > max) arr.shift();
+  }
+}
+
+export function cleanupManagedProcesses() {
+  for (const entry of liveMounts.values()) {
+    try { entry.child.kill(); } catch { /* ignore */ }
+  }
+  liveMounts.clear();
+  if (liveRunner) {
+    try { liveRunner.child.kill(); } catch { /* ignore */ }
+    liveRunner = null;
+  }
+}
 
 export const TOOLS = [
   {
@@ -69,6 +135,7 @@ export const TOOLS = [
       type: 'object',
       properties: {
         conversationId: { type: 'string', description: 'Optional Antigravity conversation ID to inspect.' },
+        verbose: { type: 'boolean', description: 'Include full recordedToolCalls map (default false for concise output).' },
       },
     },
     annotations: { readOnlyHint: true },
@@ -96,6 +163,7 @@ export const TOOLS = [
             recordDiffs: { type: 'boolean' },
             recordSummaries: { type: 'boolean' },
             recordToolMedia: { type: 'boolean' },
+            captureEdits: { type: 'boolean' },
             organization: { type: ['string', 'null'] },
             visibility: { type: 'string', enum: ['private', 'organization'] },
           },
@@ -137,15 +205,17 @@ export const TOOLS = [
   },
   {
     name: 'delta_thread_show',
-    description: 'Inspect a Delta thread transcript in full, summarize, prose, messages, highlights, or comments format.',
+    description: 'Inspect one or more Delta thread transcripts in full, summarize, prose, messages, highlights, or comments format.',
     inputSchema: {
       type: 'object',
       properties: {
-        threadId: { type: 'string', description: 'Delta thread ID, share ID, URL, or list index.' },
+        threadId: { type: 'string', description: 'Single Delta thread ID, share ID, URL, or list index.' },
+        threadIds: { type: 'array', items: { type: 'string' }, description: 'Multiple thread IDs to show in one call.' },
         format: { type: 'string', enum: ['summarize', 'prose', 'full', 'messages', 'highlights', 'comments'], description: 'Transcript projection format (default summarize).' },
         messages: { type: 'string', description: 'Inclusive message range FIRST-LAST (1 to 20 messages; requires format="messages").' },
+        current: { type: 'boolean', description: 'Read active conversation thread via DELTA_CURRENT_THREAD_ID (automatically uses format="highlights").' },
+        conversationId: { type: 'string', description: 'Optional Antigravity conversation ID used to resolve current thread when current=true.' },
       },
-      required: ['threadId'],
     },
     annotations: { readOnlyHint: true },
   },
@@ -209,13 +279,25 @@ export const TOOLS = [
   },
   {
     name: 'delta_thread_manage',
-    description: 'Manage Delta thread lifecycle and inter-thread orchestration: create, fork, sync, archive, unarchive, stop, discard, delete, send (message another thread agent), or merge (merge subthread worktrees).',
+    description: 'Full Delta thread lifecycle, inter-thread messaging, import, capture attribution, and debug inspection: create, status, fork (including version/anchor rewind), sync, archive, unarchive, stop, discard, delete, send, merge, import, inspect, request, data, capture_start, capture_stop.',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['create', 'fork', 'sync', 'archive', 'unarchive', 'stop', 'discard', 'delete', 'send', 'merge'] },
+        action: {
+          type: 'string',
+          enum: [
+            'create', 'status', 'fork', 'sync', 'archive', 'unarchive', 'stop', 'discard', 'delete',
+            'send', 'merge', 'import', 'inspect', 'request', 'data', 'capture_start', 'capture_stop',
+          ],
+        },
         threadId: { type: 'string', description: 'Target or source thread ID.' },
         threadIds: { type: 'array', items: { type: 'string' }, description: 'Thread IDs for action="sync".' },
+        conversationId: { type: 'string', description: 'Antigravity conversation ID (used to resolve externalId/threadId).' },
+        source: { type: 'string', description: 'Producer source name (default "antigravity") or import source ("conductor").' },
+        externalId: { type: 'string', description: 'Producer external session ID for status/capture.' },
+        toolCallId: { type: 'string', description: 'Tool call ID for capture_start / capture_stop.' },
+        startedAtMs: { type: 'number', description: 'Unix ms timestamp for capture_start.' },
+        endedAtMs: { type: 'number', description: 'Unix ms timestamp for capture_stop.' },
         intoThreadId: { type: 'string', description: 'Destination thread ID for action="merge".' },
         fromThreadId: { type: 'string', description: 'Sender thread ID for action="send" or "create".' },
         parentThreadId: { type: 'string', description: 'Parent thread ID for action="create".' },
@@ -223,11 +305,21 @@ export const TOOLS = [
         name: { type: 'string', description: 'Child/fork display name.' },
         prompt: { type: 'string', description: 'Initial prompt for action="create".' },
         message: { type: 'string', description: 'Message text for action="send".' },
-        model: { type: 'string', description: 'Optional provider/model-id for action="create".' },
+        model: { type: 'string', description: 'Optional provider/model-id (optionally with [effort=LEVEL]) for action="create".' },
         start: { type: 'boolean', description: 'Start the agent immediately on action="create".' },
         subthread: { type: 'boolean', description: 'Create fork as a subthread.' },
         sharedWorktrees: { type: 'boolean', description: 'Share parent worktrees.' },
         isolatedWorktrees: { type: 'boolean', description: 'Give child isolated worktree forks.' },
+        noWorktrees: { type: 'boolean', description: 'Give fork no worktrees (for create --fork-after).' },
+        forkAfter: { type: 'string', description: 'Message or tool call ID to fork after (action="create").' },
+        forkExternalId: { type: 'string', description: 'Producer external ID that recorded forkAfter (action="create").' },
+        atVersion: { type: 'string', description: 'Exact history version for action="fork".' },
+        fromVersion: { type: 'string', description: 'Snapshot containing atAnchor for action="fork".' },
+        atAnchor: { type: 'string', description: 'Encoded anchor to rewind from in action="fork".' },
+        revertToAnchor: { type: 'boolean', description: 'Rewind to anchor in copied Delta URL (action="fork").' },
+        revertNotice: { type: 'string', enum: ['record', 'omit'], description: 'Whether anchor rewind records a model-facing notice.' },
+        dryRun: { type: 'boolean', description: 'Preview without importing (action="import", default true).' },
+        stub: { type: 'string', description: 'Stub file path for action="data".' },
         organization: { type: 'string', description: 'Organization ID for action="create".' },
         visibility: { type: 'string', enum: ['private', 'organization'] },
         force: { type: 'boolean', description: 'Execute destructive delete/discard instead of preview.' },
@@ -259,6 +351,33 @@ export const TOOLS = [
     },
   },
   {
+    name: 'delta_live',
+    description: 'Manage long-lived Delta daemon connections owned by the plugin MCP server: keep a checkout or thread mounted for live file sync (`mount_checkout`, `mount_thread`, `unmount`, `list_mounts`), capture a bounded live event snapshot (`watch_thread`), or manage a local Personal Runner (`runner_start`, `runner_status`, `runner_stop`).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['mount_checkout', 'mount_thread', 'unmount', 'list_mounts', 'watch_thread', 'runner_start', 'runner_status', 'runner_stop'],
+        },
+        mountId: { type: 'string', description: 'Mount ID returned by mount_checkout/mount_thread (for action="unmount").' },
+        reference: { type: 'string', description: 'Worktree reference for action="mount_checkout".' },
+        directory: { type: 'string', description: 'Local directory to adopt/mount for action="mount_checkout".' },
+        existingCheckout: { type: 'boolean', description: 'Adopt existing checkout (default true for mount_checkout).' },
+        threadId: { type: 'string', description: 'Thread ID for mount_thread or watch_thread.' },
+        owner: { type: 'string', description: 'Owner identifier for mount_thread (auto-generated if omitted).' },
+        join: { type: 'boolean', description: 'Pass --join for explicit join attempt on mount_thread.' },
+        source: { type: 'string', description: 'Optional --source for watch_thread.' },
+        externalId: { type: 'string', description: 'Optional --external-id for watch_thread.' },
+        participate: { type: 'string', description: 'Optional --participate display name for watch_thread.' },
+        maxEvents: { type: 'integer', minimum: 1, maximum: 200, description: 'Max JSONL events to read in watch_thread (default 25).' },
+        timeoutMs: { type: 'integer', minimum: 200, maximum: 30000, description: 'Timeout ms for watch_thread (default 3000).' },
+        runnerName: { type: 'string', description: 'Display name for local Personal Runner (`delta runner serve --name`).' },
+      },
+      required: ['action'],
+    },
+  },
+  {
     name: 'delta_note',
     description: 'Create, list, read, remove, or inspect kinds of persistent file-range notes in Delta (`delta note`).',
     inputSchema: {
@@ -267,7 +386,8 @@ export const TOOLS = [
         action: { type: 'string', enum: ['kinds', 'list', 'show', 'add', 'remove'] },
         file: { type: 'string', description: 'File path relative to repository (for list/add).' },
         kind: { type: 'string', description: 'Note kind such as todo, review, rationale, decision (for list/add).' },
-        text: { type: 'string', description: 'Note payload text (for add).' },
+        text: { type: 'string', description: 'Inline note payload text (for add).' },
+        payloadFile: { type: 'string', description: 'Read note payload from this file path (for add).' },
         noteId: { type: 'string', description: 'Note ID or 6+ digit prefix (for show/remove).' },
         lines: { type: 'array', items: { type: 'string' }, description: 'Line ranges like ["10,25"] (for list/add).' },
         repository: { type: 'string', description: 'Git repository directory.' },
@@ -278,11 +398,11 @@ export const TOOLS = [
   },
   {
     name: 'delta_blame',
-    description: 'Attribute file line ranges to Git commits and captured AI tool calls (`delta blame`), or alias rewritten commits after rebase/squash (`delta commit alias`).',
+    description: 'Attribute file line ranges to Git commits and captured AI tool calls (`delta blame`), inspect blame JSON schema, or alias rewritten commits after rebase/squash (`delta commit alias`).',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['blame', 'commit_alias'], description: 'Default "blame".' },
+        action: { type: 'string', enum: ['blame', 'schema', 'commit_alias'], description: 'Default "blame".' },
         file: { type: 'string', description: 'File to blame relative to repository.' },
         repository: { type: 'string', description: 'Repository directory.' },
         revision: { type: 'string', description: 'Committed Git revision to blame.' },
@@ -296,17 +416,25 @@ export const TOOLS = [
   },
   {
     name: 'delta_account',
-    description: 'Inspect Delta auth status, manage organizations (list, current, create, switch, invite), open the Delta desktop app, check updates, or search Delta connected MCP tools.',
+    description: 'Manage Delta authentication (status, login handoff, wait, cancel, logout), organizations (list, current, create, switch, invite), app open, updates, GPUI desktop state, integration registration, and Delta MCP tool search.',
     inputSchema: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['auth_status', 'org_list', 'org_current', 'org_create', 'org_switch', 'org_invite', 'open', 'update_check', 'mcp_search'],
+          enum: [
+            'auth_status', 'auth_login', 'auth_wait', 'auth_cancel', 'auth_logout',
+            'org_list', 'org_current', 'org_create', 'org_switch', 'org_invite',
+            'open', 'update_check', 'update_install', 'integration_register', 'gpui_state', 'mcp_search',
+          ],
         },
+        loginId: { type: 'string', description: 'Sign-in attempt ID (for auth_wait / auth_cancel).' },
+        noBrowser: { type: 'boolean', description: 'Do not auto-open browser on auth_login (default true).' },
+        noWait: { type: 'boolean', description: 'Return sign-in handoff immediately on auth_login (default true).' },
         name: { type: 'string', description: 'New organization name (for org_create).' },
         orgId: { type: 'string', description: 'Organization ID (for org_switch or org_invite).' },
         emails: { type: 'array', items: { type: 'string' }, description: 'Member emails (for org_invite).' },
+        integration: { type: 'string', description: 'Integration name for integration_register (e.g. "claude-code").' },
         pathOrUrl: { type: 'string', description: 'Path or Delta link to open (for open).' },
         query: { type: 'string', description: 'Search text (for mcp_search).' },
         server: { type: 'string', description: 'Filter by MCP server ID or display name (for mcp_search).' },
@@ -314,15 +442,32 @@ export const TOOLS = [
       required: ['action'],
     },
   },
+  {
+    name: 'delta_db',
+    description: 'Inspect local DeltaDB SQLite storage (`delta db`): users, streaming stats, node attribution, largest worktree files, or decode individual node/root blobs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['users', 'stats', 'attribute', 'worktree_files', 'node', 'root'] },
+        database: { type: 'string', description: 'Optional path to a specific SQLite database file.' },
+        top: { type: 'integer', minimum: 1, maximum: 1000, description: 'Max paths for worktree_files (default 100).' },
+        digests: { type: 'boolean', description: 'Also count byte-identical copies in worktree_files.' },
+        id: { type: 'string', description: 'Node or root ID for action="node" or "root".' },
+      },
+      required: ['action'],
+    },
+    annotations: { readOnlyHint: true },
+  },
 ];
 
-export function callTool(name, args = {}, env = process.env) {
+export async function callTool(name, args = {}, env = process.env) {
   const dataDir = resolveDataDir({ env });
   const deltaBin = findDeltaBinary(env);
 
   if (name === 'delta_status') {
     const argv = ['status'];
     if (args.conversationId) argv.push('--conversation', String(args.conversationId));
+    if (args.verbose) argv.push('--verbose');
     return runManageCommand(argv, env);
   }
 
@@ -386,8 +531,22 @@ export function callTool(name, args = {}, env = process.env) {
     case 'delta_thread_list':
       return listThreads(deltaBin, { limit: args.limit ?? 20, subagents: Boolean(args.subagents) });
 
-    case 'delta_thread_show':
-      return showThread(deltaBin, args.threadId, { format: args.format || 'summarize', messages: args.messages });
+    case 'delta_thread_show': {
+      const targets = Array.isArray(args.threadIds) && args.threadIds.length > 0 ? args.threadIds : args.threadId;
+      let showEnv = env;
+      if (args.current && !env.DELTA_CURRENT_THREAD_ID) {
+        const activeTid = resolveTargetSession(dataDir, args.conversationId)?.threadId;
+        if (activeTid) {
+          showEnv = { ...env, DELTA_CURRENT_THREAD_ID: activeTid };
+        }
+      }
+      return showThread(deltaBin, targets, {
+        format: args.current ? 'highlights' : (args.format || 'summarize'),
+        messages: args.messages,
+        current: Boolean(args.current),
+        env: showEnv,
+      });
+    }
 
     case 'delta_thread_search':
       return searchThreads(deltaBin, args.query || '', {
@@ -427,8 +586,8 @@ export function callTool(name, args = {}, env = process.env) {
       const a = args.action;
       if (a === 'create') {
         return createOrReuseThread(deltaBin, {
-          source: null,
-          externalId: null,
+          source: args.source || null,
+          externalId: args.externalId || null,
           title: args.title,
           prompt: args.prompt,
           model: args.model,
@@ -438,28 +597,62 @@ export function callTool(name, args = {}, env = process.env) {
           childName: args.name,
           sharedWorktrees: Boolean(args.sharedWorktrees),
           isolatedWorktrees: Boolean(args.isolatedWorktrees),
+          forkAfter: args.forkAfter,
+          forkExternalId: args.forkExternalId,
+          noWorktrees: Boolean(args.noWorktrees),
           organization: args.organization,
           visibility: args.visibility,
         });
+      }
+      if (a === 'import') {
+        return importThreads(deltaBin, args.source || 'conductor', { dryRun: args.dryRun !== false });
       }
       if (a === 'sync') {
         const ids = Array.isArray(args.threadIds) && args.threadIds.length > 0 ? args.threadIds : [args.threadId].filter(Boolean);
         return syncThreads(deltaBin, ids);
       }
-      if (!args.threadId) return { ok: false, error: `threadId is required for action="${a}".` };
-      if (a === 'fork') return forkThread(deltaBin, args.threadId, { name: args.name, subthread: Boolean(args.subthread), sharedWorktrees: Boolean(args.sharedWorktrees) });
-      if (a === 'archive') return archiveThread(deltaBin, args.threadId);
-      if (a === 'unarchive') return unarchiveThread(deltaBin, args.threadId);
-      if (a === 'stop') return stopThread(deltaBin, args.threadId);
-      if (a === 'discard') return discardThread(deltaBin, args.threadId, { force: Boolean(args.force) });
-      if (a === 'delete') return deleteThread(deltaBin, args.threadId, Boolean(args.force));
+      const resolvedSession = resolveTargetSession(dataDir, args.conversationId);
+      const tid = args.threadId || resolvedSession?.threadId;
+      if (a === 'data') return getThreadData(deltaBin, tid, { stub: args.stub });
+      if (!tid) return { ok: false, error: `threadId is required for action="${a}".` };
+      if (a === 'status') {
+        const extId = args.externalId || resolvedSession?.conversationId;
+        if (!extId) return { ok: false, error: 'externalId or conversationId is required for action="status".' };
+        return getThreadStatus(deltaBin, { threadId: tid, source: args.source || 'antigravity', externalId: extId });
+      }
+      if (a === 'fork') {
+        return forkThread(deltaBin, tid, {
+          name: args.name,
+          subthread: Boolean(args.subthread),
+          sharedWorktrees: Boolean(args.sharedWorktrees),
+          atVersion: args.atVersion,
+          fromVersion: args.fromVersion,
+          atAnchor: args.atAnchor,
+          revertToAnchor: Boolean(args.revertToAnchor),
+          revertNotice: args.revertNotice,
+        });
+      }
+      if (a === 'archive') return archiveThread(deltaBin, tid);
+      if (a === 'unarchive') return unarchiveThread(deltaBin, tid);
+      if (a === 'stop') return stopThread(deltaBin, tid);
+      if (a === 'discard') return discardThread(deltaBin, tid, { force: Boolean(args.force) });
+      if (a === 'delete') return deleteThread(deltaBin, tid, Boolean(args.force));
+      if (a === 'inspect') return inspectThread(deltaBin, tid);
+      if (a === 'request') return getThreadRequest(deltaBin, tid);
       if (a === 'send') {
         if (!args.message) return { ok: false, error: 'message is required for action="send".' };
-        return sendThreadMessage(deltaBin, args.threadId, args.message, { fromThread: args.fromThreadId });
+        return sendThreadMessage(deltaBin, tid, args.message, { fromThread: args.fromThreadId });
       }
       if (a === 'merge') {
         if (!args.intoThreadId) return { ok: false, error: 'intoThreadId is required for action="merge".' };
-        return mergeThreadWorktrees(deltaBin, args.threadId, args.intoThreadId);
+        return mergeThreadWorktrees(deltaBin, tid, args.intoThreadId);
+      }
+      if (a === 'capture_start' || a === 'capture_stop') {
+        const extId = args.externalId || resolvedSession?.conversationId;
+        if (!extId || !args.toolCallId) return { ok: false, error: 'externalId (or conversationId) and toolCallId are required for capture.' };
+        return a === 'capture_start'
+          ? threadCaptureStart(deltaBin, { threadId: tid, source: args.source || 'antigravity', externalId: extId, toolCallId: args.toolCallId, startedAtMs: args.startedAtMs })
+          : threadCaptureStop(deltaBin, { threadId: tid, source: args.source || 'antigravity', externalId: extId, toolCallId: args.toolCallId, endedAtMs: args.endedAtMs });
       }
       return { ok: false, error: `Unsupported thread manage action: ${a}` };
     }
@@ -478,17 +671,138 @@ export function callTool(name, args = {}, env = process.env) {
       return { ok: false, error: `Unsupported worktree action: ${a}` };
     }
 
+    case 'delta_live': {
+      const a = args.action;
+      if (a === 'watch_thread') {
+        if (!args.threadId) return { ok: false, error: 'threadId is required for watch_thread.' };
+        return watchThreadSnapshot(deltaBin, args.threadId, {
+          source: args.source,
+          externalId: args.externalId,
+          participate: args.participate,
+          maxEvents: args.maxEvents ?? 25,
+          timeoutMs: args.timeoutMs ?? 3000,
+          env,
+        });
+      }
+      if (a === 'list_mounts') {
+        return {
+          ok: true,
+          mounts: Array.from(liveMounts.values()).map(({ child, ...meta }) => meta),
+        };
+      }
+      if (a === 'unmount') {
+        if (!args.mountId) return { ok: false, error: 'mountId is required for unmount.' };
+        const entry = liveMounts.get(args.mountId);
+        if (!entry) return { ok: false, error: `Mount not found: ${args.mountId}` };
+        try { entry.child.kill(); } catch { /* ignore */ }
+        liveMounts.delete(args.mountId);
+        return { ok: true, unmounted: args.mountId };
+      }
+      if (a === 'mount_checkout' || a === 'mount_thread') {
+        const id = `mount_${crypto.randomBytes(4).toString('hex')}`;
+        const cliArgs = a === 'mount_checkout'
+          ? ['--json', 'worktree', 'mount', ...(args.existingCheckout !== false ? ['--existing-checkout'] : []), args.reference, args.directory]
+          : ['--json', 'thread', 'mount', '--owner', args.owner || `antigravity-${id}`, ...(args.join ? ['--join'] : []), args.threadId];
+        if (a === 'mount_checkout' && (!args.reference || !args.directory)) {
+          return { ok: false, error: 'reference and directory are required for mount_checkout.' };
+        }
+        if (a === 'mount_thread' && !args.threadId) {
+          return { ok: false, error: 'threadId is required for mount_thread.' };
+        }
+        const logs = [];
+        const child = spawnManagedDelta(deltaBin, cliArgs, env);
+        const entry = {
+          id,
+          kind: a,
+          target: a === 'mount_checkout' ? args.reference : args.threadId,
+          directory: args.directory || null,
+          pid: child.pid,
+          startedAt: new Date().toISOString(),
+          logs,
+          child,
+        };
+        liveMounts.set(id, entry);
+        child.stdout.on('data', (c) => appendRingLog(logs, c));
+        child.stderr.on('data', (c) => appendRingLog(logs, c));
+        child.on('exit', () => { liveMounts.delete(id); });
+        // Give the process a brief moment to emit initial mount confirmation or immediate error.
+        await new Promise((r) => setTimeout(r, 400));
+        const running = liveMounts.has(id);
+        return {
+          ok: running,
+          mountId: id,
+          running,
+          pid: entry.pid,
+          logs: [...logs],
+          error: running ? null : (logs.join(' | ') || 'Mount process exited immediately'),
+        };
+      }
+      if (a === 'runner_status') {
+        if (!liveRunner) {
+          return { ok: true, running: false, hint: 'Use action="runner_start" with runnerName to start a local Personal Runner.' };
+        }
+        return {
+          ok: true,
+          running: true,
+          name: liveRunner.name,
+          pid: liveRunner.pid,
+          startedAt: liveRunner.startedAt,
+          logs: [...liveRunner.logs],
+        };
+      }
+      if (a === 'runner_stop') {
+        if (!liveRunner) return { ok: true, stopped: false, message: 'No managed Personal Runner is running.' };
+        const stoppedName = liveRunner.name;
+        try { liveRunner.child.kill(); } catch { /* ignore */ }
+        liveRunner = null;
+        return { ok: true, stopped: true, name: stoppedName };
+      }
+      if (a === 'runner_start') {
+        if (liveRunner) {
+          return { ok: true, alreadyRunning: true, name: liveRunner.name, pid: liveRunner.pid, logs: [...liveRunner.logs] };
+        }
+        const cliArgs = ['runner', 'serve'];
+        if (args.runnerName) cliArgs.push('--name', String(args.runnerName));
+        const logs = [];
+        const child = spawnManagedDelta(deltaBin, cliArgs, env);
+        liveRunner = {
+          name: args.runnerName || 'default-host',
+          pid: child.pid,
+          startedAt: new Date().toISOString(),
+          logs,
+          child,
+        };
+        child.stdout.on('data', (c) => appendRingLog(logs, c));
+        child.stderr.on('data', (c) => appendRingLog(logs, c));
+        child.on('exit', () => { liveRunner = null; });
+        await new Promise((r) => setTimeout(r, 600));
+        const running = Boolean(liveRunner);
+        return {
+          ok: running,
+          running,
+          name: args.runnerName || 'default-host',
+          pid: child.pid,
+          logs: [...logs],
+          error: running ? null : (logs.join(' | ') || 'Runner process exited immediately'),
+        };
+      }
+      return { ok: false, error: `Unsupported live action: ${a}` };
+    }
+
     case 'delta_note': {
       const opts = { repository: args.repository, cwd: args.repository || process.cwd() };
       if (args.action === 'kinds') return listNoteKinds(deltaBin, opts);
       if (args.action === 'list') return listNotes(deltaBin, { ...opts, file: args.file, kind: args.kind, lines: args.lines || [], revision: args.revision });
       if (args.action === 'show') return showNote(deltaBin, args.noteId, opts);
-      if (args.action === 'add') return addNote(deltaBin, { ...opts, file: args.file, kind: args.kind, text: args.text, lines: args.lines || [], revision: args.revision });
+      if (args.action === 'add') return addNote(deltaBin, { ...opts, file: args.file, kind: args.kind, text: args.text, payloadFile: args.payloadFile, lines: args.lines || [], revision: args.revision });
       if (args.action === 'remove') return removeNote(deltaBin, args.noteId, opts);
       return { ok: false, error: `Unsupported note action: ${args.action}` };
     }
 
     case 'delta_blame': {
+      if (args.action === 'schema') {
+        return blameSchema(deltaBin, { jsonVersion: args.jsonVersion });
+      }
       if (args.action === 'commit_alias') {
         if (!args.from || !args.to) return { ok: false, error: 'from and to are required for commit_alias.' };
         return aliasCommit(deltaBin, { from: args.from, to: args.to, repository: args.repository, cwd: args.repository || process.cwd() });
@@ -506,6 +820,10 @@ export function callTool(name, args = {}, env = process.env) {
     case 'delta_account': {
       switch (args.action) {
         case 'auth_status': return { ok: true, ...checkAuthStatus(deltaBin) };
+        case 'auth_login': return authLogin(deltaBin, { noBrowser: args.noBrowser !== false, noWait: args.noWait !== false });
+        case 'auth_wait': return args.loginId ? authWait(deltaBin, args.loginId) : { ok: false, error: 'loginId is required.' };
+        case 'auth_cancel': return args.loginId ? authCancel(deltaBin, args.loginId) : { ok: false, error: 'loginId is required.' };
+        case 'auth_logout': return authLogout(deltaBin);
         case 'org_list': return listOrganizations(deltaBin);
         case 'org_current': return currentOrganization(deltaBin);
         case 'org_create': return createOrganization(deltaBin, args.name);
@@ -513,8 +831,24 @@ export function callTool(name, args = {}, env = process.env) {
         case 'org_invite': return inviteToOrganization(deltaBin, args.emails || [], args.orgId);
         case 'open': return openInDelta(deltaBin, args.pathOrUrl);
         case 'update_check': return checkDeltaUpdate(deltaBin);
+        case 'update_install': return installDeltaUpdate(deltaBin);
+        case 'integration_register': return registerIntegration(deltaBin, args.integration || 'claude-code');
+        case 'gpui_state': return getGpuiState(deltaBin);
         case 'mcp_search': return searchDeltaMcpTools(deltaBin, args.query || '', { server: args.server });
         default: return { ok: false, error: `Unsupported account action: ${args.action}` };
+      }
+    }
+
+    case 'delta_db': {
+      const dbOpt = { database: args.database };
+      switch (args.action) {
+        case 'users': return dbUsers(deltaBin, dbOpt);
+        case 'stats': return dbStats(deltaBin, dbOpt);
+        case 'attribute': return dbAttribute(deltaBin, dbOpt);
+        case 'worktree_files': return dbWorktreeFiles(deltaBin, { ...dbOpt, top: args.top ?? 100, digests: Boolean(args.digests) });
+        case 'node': return args.id ? dbNode(deltaBin, args.id, dbOpt) : { ok: false, error: 'id is required for action="node".' };
+        case 'root': return args.id ? dbRoot(deltaBin, args.id, dbOpt) : { ok: false, error: 'id is required for action="root".' };
+        default: return { ok: false, error: `Unsupported db action: ${args.action}` };
       }
     }
 
@@ -523,7 +857,7 @@ export function callTool(name, args = {}, env = process.env) {
   }
 }
 
-export function handleJsonRpcMessage(msg, env = process.env) {
+export async function handleJsonRpcMessage(msg, env = process.env) {
   if (!msg || typeof msg !== 'object') {
     return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
   }
@@ -564,7 +898,7 @@ export function handleJsonRpcMessage(msg, env = process.env) {
     const toolName = params?.name;
     const toolArgs = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
     try {
-      const outcome = callTool(toolName, toolArgs, env);
+      const outcome = await callTool(toolName, toolArgs, env);
       return {
         jsonrpc: '2.0',
         id,
@@ -595,7 +929,8 @@ export function handleJsonRpcMessage(msg, env = process.env) {
 
 function startStdioServer() {
   let buffer = Buffer.alloc(0);
-  let framing = 'ndjson'; // Auto-switches to 'content-length' if client sends Content-Length headers.
+  let framing = 'ndjson';
+  let chain = Promise.resolve();
 
   function send(response) {
     if (!response) return;
@@ -608,9 +943,19 @@ function startStdioServer() {
     }
   }
 
+  function dispatch(rawMsg) {
+    chain = chain.then(async () => {
+      try {
+        const resp = await handleJsonRpcMessage(JSON.parse(rawMsg));
+        send(resp);
+      } catch {
+        send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+      }
+    });
+  }
+
   function processBuffer() {
     while (buffer.length > 0) {
-      // Check for Content-Length header framing.
       const headPreview = buffer.slice(0, 32).toString('utf8');
       if (/^Content-Length:/i.test(headPreview)) {
         framing = 'content-length';
@@ -627,25 +972,16 @@ function startStdioServer() {
         if (buffer.length < bodyStart + contentLen) return;
         const rawMsg = buffer.slice(bodyStart, bodyStart + contentLen).toString('utf8');
         buffer = buffer.slice(bodyStart + contentLen);
-        try {
-          send(handleJsonRpcMessage(JSON.parse(rawMsg)));
-        } catch {
-          send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
-        }
+        dispatch(rawMsg);
         continue;
       }
 
-      // Standard MCP stdio newline-delimited JSON framing.
       const nlIdx = buffer.indexOf(0x0a);
       if (nlIdx === -1) return;
       const line = buffer.slice(0, nlIdx).toString('utf8').trim();
       buffer = buffer.slice(nlIdx + 1);
       if (!line) continue;
-      try {
-        send(handleJsonRpcMessage(JSON.parse(line)));
-      } catch {
-        send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
-      }
+      dispatch(line);
     }
   }
 
@@ -654,9 +990,18 @@ function startStdioServer() {
     processBuffer();
   });
 
+  process.stdin.on('end', () => {
+    chain.finally(() => cleanupManagedProcesses());
+  });
+
   process.stdin.on('error', () => {
+    cleanupManagedProcesses();
     process.exit(0);
   });
+
+  process.on('SIGINT', () => { cleanupManagedProcesses(); process.exit(0); });
+  process.on('SIGTERM', () => { cleanupManagedProcesses(); process.exit(0); });
+  process.on('exit', () => cleanupManagedProcesses());
 }
 
 const isDirectRun = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;

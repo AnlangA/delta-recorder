@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "delta-recorder",
   "displayName": "Delta Recorder",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Unofficial community Zed Delta integration: auto-records sessions, files, diffs, and worktrees via hooks, plus full MCP tools for threads, Q&A, worktrees, notes, and blame.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
