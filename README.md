@@ -1,87 +1,93 @@
 # Delta Recorder
 
-> **Unofficial community plugin** — automatically records your local Antigravity coding sessions, agent thoughts, tool calls, plan steps, and Git worktrees into [Zed Delta](https://delta.dev) via lifecycle hooks.
+> **Unofficial community plugin** for [Zed Delta](https://delta.dev) — automatically records your local Antigravity sessions, files, diffs, plans, and Git worktrees via lifecycle hooks, and exposes **all Delta CLI capabilities** through a zero-dependency local MCP server (`delta-recorder_delta`) and 5 slash-command skills.
 
 ## Features
 
-- **Automatic zero-friction recording**: Bridges Antigravity's `SessionStart`, `PreInvocation`, `PostToolUse`, and `Stop` lifecycle hooks directly to Delta's external producer CLI contract (`delta thread create` + `delta thread append` schema-1 JSONL).
-- **Non-blocking & fail-open**: Appends records with `--acknowledge local` so local DeltaDB writes return immediately while the Delta app syncs to the cloud asynchronously. If `delta` is missing, signed out, or unavailable, hooks log diagnostics and exit cleanly without ever blocking or breaking your session.
-- **Rich timeline mapping**:
-  - Automatically syncs Antigravity's generated or renamed conversation title from `annotations/<conversationId>.pbtxt` (with smart prompt fallback on turn 1), and nests Antigravity subagents as Delta child threads (`--parent`).
-  - Strips internal `<USER_REQUEST>` / metadata wrappers and embeds user-uploaded images (`.png`, `.jpg`, `.webp`, `.gif`, up to 4 MiB) inline as schema-1 image content blocks inside Delta threads.
-  - Records agent thoughts (`agent_thought`), replies (`agent_message`), plan updates (`update_steps` → `plan_update`), and structured tool calls (`read`, `edit`, `execute`, `search`, `fetch`, `think`) with workspace-relative file paths.
-  - Automatically attaches Git worktrees (`delta worktree create` + `delta worktree attach`) when working in a Git repository.
-  - Skips recording automatically when running inside Delta via ACP (`DELTA_CURRENT_THREAD_ID` guard) to prevent duplicate threads.
-- **Cross-platform (Windows, macOS, Linux)**: Zero external npm dependencies (pure Node.js ESM). Automatically discovers `delta` across standard install paths on Windows (`%LOCALAPPDATA%\Programs\Delta\bin\delta.exe`), macOS (`/Applications/Delta.app/Contents/MacOS/delta`, `~/.local/bin/delta`), and Linux (`~/.local/bin/delta`, `/usr/local/bin/delta`), or via `DELTA_BIN`.
-- **Bundled slash-command skills**:
-  - `/delta-status` — Inspect CLI/auth health, active Delta thread binding, recent logs, pause/resume recording, or backfill the current session.
-  - `/delta-share` — Share the current recorded thread with your Delta organization, invite teammates by email, or make it private again.
-  - `/delta-threads` — List, search, and inspect recorded Delta threads, or run `delta blame` on files in your workspace.
+### 1. Automatic Zero-Friction Session Recording (`hooks.json`)
+- **Full lifecycle coverage**: Bridges Antigravity's `SessionStart`, `PreInvocation`, `PostToolUse`, and `Stop` hooks to Delta's external producer contract (`delta thread create` + `delta thread append` schema-1 JSONL).
+- **Non-blocking & fail-open**: Appends records with `--acknowledge local` so local DeltaDB writes return immediately while Delta syncs to the cloud asynchronously. If `delta` is missing, signed out, or unavailable, hooks log diagnostics and exit `0` with `{}` without ever blocking your session.
+- **Real Antigravity titles & subagent nesting**:
+  - Automatically reads Antigravity's generated or renamed title from `annotations/<conversationId>.pbtxt` and syncs it via `session_info_update` (with smart UUID-stripped prompt fallback on turn 1).
+  - Detects Antigravity subagent sessions and creates them as nested Delta child threads (`--parent --shared-worktrees --name`) instead of top-level `"Recorded conversation"` entries.
+- **All media & file types**:
+  - Embeds user-uploaded images (`.png`, `.jpg`, `.webp`, `.gif` → `image`), audio (`.mp3`, `.wav`, `.ogg`, `.m4a`, `.flac`, `.webm` → `audio`), text/spreadsheets/code (`.csv`, `.tsv`, `.md`, `.json`, `.yaml`, code files → inline rendered `resource.text`), and binary documents (`.pdf`, `.xlsx`, `.docx`, `.zip` → preserved `resource.blob`, or `resource_link` when above the inline size threshold).
+  - Also captures tool-result media (`step.media`) inline inside tool cards.
+- **Inline code diffs & search summaries**:
+  - Synthesizes unified `git_patch` diffs (`type: "diff"`) for `edit_file` / `write_file` / `replace_file_content` so Delta renders colored inline diffs directly inside tool cards.
+  - Emits turn & thread search `summary` envelopes (`generatedTitle`, `summary`, `keywords`, `intents`) on turn completion so recorded threads work seamlessly with `delta thread search` and `delta thread ask`.
+- **Git worktrees & ACP guard**:
+  - Automatically creates and attaches Git worktrees (`delta worktree create` + `attach`).
+  - Automatically skips recording when already running inside Delta via ACP (`DELTA_CURRENT_THREAD_ID`) to prevent duplicate threads.
+
+### 2. Full Delta MCP Tool Server (`mcp_config.json` → `delta-recorder_delta`)
+
+Exposes 14 typed, zero-dependency MCP tools covering every probed Delta CLI feature:
+
+| MCP Tool | Capabilities |
+| --- | --- |
+| `delta_status` | CLI version, contract compatibility, auth status, orgs, recorder config, active session, live thread status, logs |
+| `delta_recording_control` | `pause` / `resume` (global or session), update recording config toggles, manual `sync` backfill |
+| `delta_attach_file` | Attach any local file (image, audio, PDF, CSV, XLSX, DOCX, code), external URL (`resource_link`), `notice`, or rename title |
+| `delta_thread_list` | List persisted threads (`limit`, `subagents`) |
+| `delta_thread_show` | Read transcript (`summarize`, `prose`, `full`, `messages`, `highlights`, `comments`) |
+| `delta_thread_search` | Full Delta query syntax (`repo:`, `from:`, `title:`, `body:`, `after:`, `wrote:`, `--local`, `--similar-to`) |
+| `delta_thread_ask` | Ask natural-language questions answered across persisted Delta threads (`delta thread ask`) |
+| `delta_thread_tree` | Inspect parent/child/fork thread hierarchy (`delta thread tree`) |
+| `delta_thread_share` | `share` (`--visibility organization`), `unshare`, and `invite` collaborators by email |
+| `delta_thread_manage` | `create`, `fork`, `sync`, `archive`, `unarchive`, `stop`, `discard`, `delete`, `send` (inter-thread messaging), `merge` |
+| `delta_worktree` | `list`, `create`, `attach`, `detach`, `diff` (incl. `--merge` preview), `merge`, `mount`, `separate`, and `add` (`delta add`) |
+| `delta_note` | Persistent file-range notes (`kinds`, `list`, `show`, `add`, `remove`) |
+| `delta_blame` | Line-level Git & AI tool-call attribution (`delta blame` v1/v2) and rewritten commit aliasing (`delta commit alias`) |
+| `delta_account` | `auth_status`, `org_list`, `org_current`, `org_create`, `org_switch`, `org_invite`, `open` desktop app, `update_check`, `mcp_search` |
+
+### 3. Bundled Slash-Command Skills (`skills/`)
+- `/delta-status` — Status diagnostics, pause/resume/config, file attachment, organizations & Delta MCP search
+- `/delta-share` — Share/unshare threads and invite teammates by email
+- `/delta-threads` — List, search, Q&A (`ask`), inspect, fork, archive, merge, and message threads
+- `/delta-worktrees` — Manage shared worktrees, merge previews, mounts, and `delta add`
+- `/delta-notes` — Manage file-range notes, `delta blame`, and `delta commit alias`
 
 ## Prerequisites
 
-1. **Node.js 18+** available on `PATH` (`node --version`).
+1. **Node.js 18+** on `PATH` (`node --version`).
 2. **Zed Delta CLI** installed (https://delta.dev) and signed in:
    ```bash
    delta auth login
    ```
-3. **Local surfaces only**: Because this plugin invokes your local `delta` CLI, it runs on local Antigravity App, Antigravity CLI, and IDE surfaces (not Remote Agents cloud sandboxes).
+3. **Local surfaces**: Runs on local Antigravity App, Antigravity CLI, and IDE surfaces (not Remote Agents cloud sandboxes).
 
 ## Installation
-
-Install directly from GitHub with the Antigravity CLI:
 
 ```bash
 agy plugin install https://github.com/AnlangA/delta-recorder
 ```
 
-Or install from a local clone:
+Or from a local clone:
 
 ```bash
 git clone https://github.com/AnlangA/delta-recorder.git
 agy plugin install ./delta-recorder
 ```
 
-Verify installation:
-
-```bash
-agy plugin list
-```
-
 ## Configuration & Environment Variables
 
 | Environment Variable | Purpose |
 | --- | --- |
-| `DELTA_BIN` | Explicit path to the `delta` / `delta.exe` binary (overrides automatic discovery). |
-| `DELTA_ORGANIZATION` | Override the Delta organization ID used when creating recorded threads (defaults to your current active organization from `delta org list`). |
-| `DELTA_VISIBILITY` | Initial cloud record visibility for newly recorded threads: `private` (default) or `organization`. |
-| `DELTA_RECORDER_DISABLED` | Set to `1` or `true` to temporarily disable automatic recording without disabling the plugin. |
+| `DELTA_BIN` | Explicit path to the `delta` / `delta.exe` binary (overrides automatic cross-platform discovery). |
+| `DELTA_ORGANIZATION` | Override the Delta organization ID used for newly recorded threads (defaults to active org from `delta org list`). |
+| `DELTA_VISIBILITY` | Initial cloud record visibility: `private` (default) or `organization`. |
+| `DELTA_RECORDER_DISABLED` | Set to `1` or `true` to disable automatic recording without disabling the plugin. |
 | `DELTA_RECORDER_FORCE` | Set to `1` to record even when `DELTA_CURRENT_THREAD_ID` is set. |
-| `DELTA_RECORDER_DATA_DIR` | Override the directory where session cursors, config, and logs are stored (defaults to `PLUGIN_DATA`). |
-
-You can also pause or resume recording persistently via `/delta-status` or:
-
-```bash
-node scripts/manage.mjs pause
-node scripts/manage.mjs resume
-```
-
-## How It Works
-
-| Antigravity Hook | Action |
-| --- | --- |
-| `SessionStart` | Checks Delta CLI contract (`delta thread contract`) and auth, idempotently creates or reuses a Delta thread keyed by `--source antigravity --external-id <conversationId>`, reconciles `next_sequence`, and attaches any Git repository worktree. |
-| `PreInvocation` (`invocationNum == 0`) | Opens a new Delta turn (`state_update: running`), sets the thread title on the first turn (`session_info_update`), and immediately appends the cleaned user message (`user_message`) with `--acknowledge local`. |
-| `PostToolUse` (`matcher: "*"`) | Flushes any preceding planner thinking/prose from `transcript.jsonl`, emits ACP-formatted `tool_call_update` records (plus `plan_update` for `update_steps`), and attaches tool output or errors. |
-| `Stop` | Incrementally flushes all remaining transcript steps since the last cursor and closes the active turn (`state_update: idle`). |
+| `DELTA_RECORDER_DATA_DIR` | Override persistent state/config/log directory (defaults to `PLUGIN_DATA`). |
 
 ## Validation & Testing
 
 ```bash
-# Run unit & integration tests (zero dependencies, built-in Node test runner)
+# Run unit, hook, and MCP stdio protocol tests (zero dependencies)
 node --test tests/recorder.test.mjs
 
-# Validate plugin manifest, hooks, skills, and assets strictly
+# Validate plugin manifest, MCP server config, hooks, skills, and assets strictly
 agy plugin validate --strict .
 ```
 

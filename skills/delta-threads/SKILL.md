@@ -1,39 +1,34 @@
 ---
 name: delta-threads
 description: >-
-  List, search, and inspect recorded Zed Delta threads, or query Delta blame
-  for a file in the current Git repository. Use when the user asks to browse
-  past Delta threads, search recorded agent conversations, inspect a specific
-  Delta thread transcript, or see which Delta thread or tool call authored
-  lines of code.
+  List, search, inspect, ask questions across, fork, archive, merge, or message
+  Zed Delta threads and inspect thread trees. Use when the user wants to browse
+  or search past Delta sessions, ask a question across history, manage threads,
+  or coordinate across Delta subthreads.
 ---
 
-# Inspect Delta Threads & Blame
+# Manage, Search & Query Delta Threads
 
-Use the bundled helper script `../../scripts/manage.mjs` (relative to this `SKILL.md` file) to query local and synced Delta threads and blame attribution.
+Prefer the bundled `delta-recorder_delta` MCP server tools (`delta_thread_list`, `delta_thread_show`, `delta_thread_search`, `delta_thread_ask`, `delta_thread_tree`, `delta_thread_manage`); fall back to `node <plugin-root>/scripts/manage.mjs`.
 
 ## Instructions
 
-1. **List recent Delta threads**:
-   ```bash
-   node <plugin-root>/scripts/manage.mjs threads --limit 20
-   ```
+1. **List & browse threads**:
+   - MCP: `delta_thread_list` (`limit`, `subagents`).
+   - CLI: `manage.mjs threads --limit 20`.
 
-2. **Search threads by keyword or topic**:
-   ```bash
-   node <plugin-root>/scripts/manage.mjs search "<query>"
-   ```
+2. **Search threads with Delta query language**:
+   - MCP: `delta_thread_search` (`query`, `local`, `subagents`, `similarTo`, `limit`).
+   - Supports `"phrases"`, `AND`/`OR`/`NOT`, `title:`, `body:` (requires `local: true`), `repo:`, `from:me`, `after:7d`, `before:`, `during:`, `is:archived`, `wrote:PATH#L1-L40`, `worktree:`.
 
-3. **Inspect a specific thread's transcript**:
-   ```bash
-   node <plugin-root>/scripts/manage.mjs show "<thread-id>" --format summarize
-   ```
-   Supported `--format` options: `summarize` (default), `prose` (user prompts and agent replies), `messages`, `highlights`, `comments`, or `full`.
+3. **Ask a natural-language question across past threads**:
+   - MCP: `delta_thread_ask` (`question`, optional `threads`, `from`, `local`, `limit`, `model`).
+   - CLI: `manage.mjs ask "<question>" --local`.
 
-4. **Check Delta blame for a file** (attributes committed line ranges to Git commits and captured agent tool calls):
-   ```bash
-   node <plugin-root>/scripts/manage.mjs blame "<path-to-file>" --cwd "<workspace-root>"
-   ```
+4. **Read a transcript or inspect its hierarchy tree**:
+   - MCP: `delta_thread_show` (`threadId`, `format`: `summarize` | `prose` | `full` | `messages` | `highlights` | `comments`, `messages`: `"1-10"`).
+   - MCP: `delta_thread_tree` (`threadId`, `cursor`).
 
-5. **Summarize concisely**:
-   Format thread lists as a compact Markdown table (Title, Thread ID, Updated/Status) and highlight relevant matches or blame attributions without dumping raw JSON unless the user asks for it.
+5. **Lifecycle & inter-thread operations**:
+   - MCP: `delta_thread_manage` supports `create`, `fork` (`name`, `subthread`, `sharedWorktrees`), `sync`, `archive`, `unarchive`, `stop`, `discard` (`force`), `delete` (`force`), `send` (`message`, `fromThreadId`), and `merge` (`intoThreadId`).
+   - Always confirm before passing `force: true` on `delete` or `discard`.

@@ -11,6 +11,10 @@ export const DEFAULT_CONFIG = Object.freeze({
   recordThinking: true,
   recordToolOutput: true,
   recordImages: true,
+  recordFiles: true,
+  recordDiffs: true,
+  recordSummaries: true,
+  recordToolMedia: true,
   source: 'antigravity',
   producerName: 'Antigravity',
   organization: null,
@@ -101,7 +105,6 @@ export function writeJsonAtomic(filePath, data) {
   try {
     fs.renameSync(tmpPath, filePath);
   } catch {
-    // On Windows an antivirus or concurrent reader can briefly lock the target.
     try {
       fs.copyFileSync(tmpPath, filePath);
     } finally {
@@ -143,6 +146,7 @@ export function createInitialSessionState(conversationId) {
     conversationId,
     threadId: null,
     threadUrl: null,
+    lastVersion: null,
     nextSequence: 1,
     activeTurnSequence: null,
     titleSet: false,
@@ -156,6 +160,9 @@ export function createInitialSessionState(conversationId) {
     recordedUserSteps: [],
     lastUserPromptHash: null,
     lastRecordedUserHash: null,
+    lastTurnUserText: null,
+    lastTurnAgentText: null,
+    touchedFiles: [],
     workspacePaths: [],
     transcriptPath: null,
     paused: false,
@@ -179,6 +186,7 @@ export function loadSessionState(dataDir, conversationId) {
       ? saved.recordedToolCalls
       : {},
     recordedUserSteps: Array.isArray(saved.recordedUserSteps) ? saved.recordedUserSteps : [],
+    touchedFiles: Array.isArray(saved.touchedFiles) ? saved.touchedFiles : [],
     workspacePaths: Array.isArray(saved.workspacePaths) ? saved.workspacePaths : [],
   };
 }

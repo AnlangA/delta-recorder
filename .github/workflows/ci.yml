@@ -21,4 +21,4 @@ jobs:
         run: node --test tests/recorder.test.mjs
       - name: Validate JSON files
         run: |
-          node -e "JSON.parse(require('fs').readFileSync('plugin.json','utf8')); JSON.parse(require('fs').readFileSync('hooks.json','utf8'));"
+          node -e "for (const f of ['plugin.json','hooks.json','mcp_config.json']) JSON.parse(require('fs').readFileSync(f,'utf8'));"

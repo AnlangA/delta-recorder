@@ -28,17 +28,23 @@ import {
   buildIdleUpdate,
   buildPlanUpdate,
   buildRunningUpdate,
+  buildSummaryEnvelope,
   buildTitleUpdate,
   buildToolCallResultUpdate,
   buildToolCallStartUpdate,
+  buildToolDiffContent,
   buildUserMessageUpdate,
   cleanToolResultContent,
   deriveThreadTitle,
   detectSubagentFromSteps,
-  extractUploadedImagePaths,
+  displayPath,
+  EDIT_TOOL_NAMES,
+  extractStepMediaBlocks,
+  extractToolTargetPath,
+  extractUploadedAttachmentPaths,
   extractUserRequest,
   hashText,
-  loadImageContentBlock,
+  loadFileContentBlock,
   readAntigravityTitle,
   readTranscriptStepByIndex,
   readTranscriptSteps,
@@ -59,7 +65,7 @@ function resolveTargetOrganization(deltaBin, config, env) {
 /**
  * Ensure a Delta thread binding exists and its sequence frontier is synchronized.
  */
-function ensureBinding(deltaBin, state, config, payload, dataDir, env) {
+export function ensureBinding(deltaBin, state, config, payload, dataDir, env) {
   if (state.threadId) {
     return true;
   }
@@ -110,7 +116,6 @@ function ensureBinding(deltaBin, state, config, payload, dataDir, env) {
     childName: childName || undefined,
     sharedWorktrees: Boolean(parentThreadId),
   });
-  // If attaching as a child thread failed (e.g. parent not synced yet), fall back cleanly to a standalone thread.
   if (!created.ok && parentThreadId) {
     appendLog(dataDir, 'WARN', `Child thread create under ${parentThreadId} failed (${created.error}); falling back to standalone thread`);
     parentThreadId = null;
@@ -130,7 +135,6 @@ function ensureBinding(deltaBin, state, config, payload, dataDir, env) {
 
   state.threadId = created.threadId;
 
-  // Query authoritative frontier so resumed or recreated local state never reuses sequence numbers.
   const status = getThreadStatus(deltaBin, {
     threadId: state.threadId,
     source: config.source,
@@ -139,6 +143,7 @@ function ensureBinding(deltaBin, state, config, payload, dataDir, env) {
   if (status.ok) {
     state.nextSequence = Math.max(state.nextSequence, status.nextSequence);
     if (status.url) state.threadUrl = status.url;
+    if (status.version) state.lastVersion = status.version;
     if (status.title && !PLACEHOLDER_TITLES.has(status.title)) {
       state.title = status.title;
       state.titleSet = true;
@@ -158,7 +163,7 @@ function ensureBinding(deltaBin, state, config, payload, dataDir, env) {
  * Attach any Git repositories in the session's workspace paths (idempotently).
  */
 function maybeAttachWorktrees(deltaBin, state, config, payload, dataDir) {
-  if (!config.autoAttachWorktree || !state.threadId) return;
+  if (!config.autoAttachWorktree || !state.threadId || state.isSubagent) return;
   const candidates = [];
   if (Array.isArray(payload.workspacePaths)) {
     candidates.push(...payload.workspacePaths);
@@ -199,6 +204,18 @@ function primaryWorkspaceRoot(payload, state) {
   return undefined;
 }
 
+function trackTouchedFile(state, rawArgs, workspaceRoot) {
+  const target = extractToolTargetPath(rawArgs);
+  if (!target) return;
+  const rel = displayPath(target, workspaceRoot) || target;
+  if (!state.touchedFiles.includes(rel)) {
+    state.touchedFiles.push(rel);
+    if (state.touchedFiles.length > 32) {
+      state.touchedFiles = state.touchedFiles.slice(-32);
+    }
+  }
+}
+
 /**
  * Queue a schema-1 record into `pending`, advancing `state.nextSequence`.
  */
@@ -224,14 +241,16 @@ function closeActiveTurn(state, pending, terminationReason, errorText) {
     const turnSeq = state.activeTurnSequence;
     enqueue(state, pending, buildIdleUpdate(terminationReason, errorText), { turnSequence: turnSeq });
     state.activeTurnSequence = null;
+    return turnSeq;
   }
+  return null;
 }
 
 /**
  * Flush queued records to Delta. If Delta reports a sequence mismatch, refresh frontier once and retry.
  */
-function flushPending(deltaBin, state, config, pending, dataDir) {
-  if (pending.length === 0 || !state.threadId) return { ok: true, acceptedCount: 0 };
+export function flushPending(deltaBin, state, config, pending, dataDir) {
+  if (pending.length === 0 || !state.threadId) return { ok: true, acceptedCount: 0, lastVersion: state.lastVersion };
 
   let res = appendThreadRecords(deltaBin, {
     threadId: state.threadId,
@@ -243,7 +262,6 @@ function flushPending(deltaBin, state, config, pending, dataDir) {
   });
 
   if (!res.ok && res.acceptedCount === 0) {
-    // Reconcile frontier once in case local state fell behind DeltaDB.
     const status = getThreadStatus(deltaBin, {
       threadId: state.threadId,
       source: config.source,
@@ -277,15 +295,18 @@ function flushPending(deltaBin, state, config, pending, dataDir) {
   if (typeof res.nextSequence === 'number' && res.nextSequence > state.nextSequence) {
     state.nextSequence = res.nextSequence;
   }
+  if (res.lastVersion) {
+    state.lastVersion = res.lastVersion;
+  }
 
   if (!res.ok) {
     state.lastError = `delta thread append failed: ${res.error}`;
     appendLog(dataDir, 'ERROR', state.lastError);
-    return { ok: false, acceptedCount: res.acceptedCount };
+    return { ok: false, acceptedCount: res.acceptedCount, lastVersion: state.lastVersion };
   }
 
   state.lastError = null;
-  return { ok: true, acceptedCount: res.acceptedCount };
+  return { ok: true, acceptedCount: res.acceptedCount, lastVersion: state.lastVersion };
 }
 
 /**
@@ -322,7 +343,7 @@ function setFallbackTitleIfUnset(state, pending, candidateText, source = 'prompt
 
 /**
  * Incrementally convert new Antigravity transcript.jsonl steps into Delta schema-1 records.
- * Returns `{ recordedUserInputs }` so PreInvocation avoids duplicating messages already present in transcript.
+ * Supports all uploaded media/files, inline edit diffs, tool output media, plans, thoughts, and subagents.
  */
 export function syncTranscriptSteps(state, config, payload, pending, { maxStepExclusive = Infinity } = {}) {
   const transcriptPath = payload.transcriptPath || state.transcriptPath;
@@ -343,21 +364,31 @@ export function syncTranscriptSteps(state, config, payload, pending, { maxStepEx
 
     if (step.type === 'USER_INPUT') {
       const clean = extractUserRequest(step.content || '');
-      const imagePaths = config.recordImages !== false ? extractUploadedImagePaths(step.content || '') : [];
-      const imageBlocks = imagePaths.map((p) => loadImageContentBlock(p)).filter(Boolean);
-      const fingerprint = hashText(`${clean}\n${imagePaths.join('\n')}`);
+      const attachmentPaths = (config.recordImages !== false || config.recordFiles !== false)
+        ? extractUploadedAttachmentPaths(step.content || '')
+        : [];
+      const attachmentBlocks = attachmentPaths
+        .map((p) => loadFileContentBlock(p, {
+          allowImages: config.recordImages !== false,
+          allowFiles: config.recordFiles !== false,
+        }))
+        .filter(Boolean);
+      const fingerprint = hashText(`${clean}\n${attachmentPaths.join('\n')}`);
       const alreadyRecorded = state.recordedUserSteps.includes(idx) ||
-        (imageBlocks.length === 0 && state.lastUserPromptHash && state.lastUserPromptHash === hashText(clean));
+        (attachmentBlocks.length === 0 && state.lastUserPromptHash && state.lastUserPromptHash === hashText(clean));
 
-      if ((clean || imageBlocks.length > 0) && !alreadyRecorded) {
+      if ((clean || attachmentBlocks.length > 0) && !alreadyRecorded) {
         closeActiveTurn(state, pending);
         ensureActiveTurn(state, pending);
         if (clean) {
+          state.lastTurnUserText = clean;
           setFallbackTitleIfUnset(state, pending, clean, 'prompt');
-        } else if (imageBlocks.length > 0) {
-          setFallbackTitleIfUnset(state, pending, 'Uploaded image conversation', 'prompt');
+        } else if (attachmentBlocks.length > 0) {
+          const firstName = attachmentPaths[0] ? path.basename(attachmentPaths[0]) : 'attachment';
+          state.lastTurnUserText = `Uploaded ${firstName}`;
+          setFallbackTitleIfUnset(state, pending, `Uploaded ${firstName}`, 'prompt');
         }
-        const update = buildUserMessageUpdate(`ag:${state.conversationId}:user:${idx}`, clean, imageBlocks);
+        const update = buildUserMessageUpdate(`ag:${state.conversationId}:user:${idx}`, clean, attachmentBlocks);
         if (update) {
           enqueue(state, pending, update);
           recordedUserInputs += 1;
@@ -382,6 +413,7 @@ export function syncTranscriptSteps(state, config, payload, pending, { maxStepEx
         ensureActiveTurn(state, pending);
         setFallbackTitleIfUnset(state, pending, subInfo.taskTitle, 'subagent');
         if (subInfo.taskText) {
+          state.lastTurnUserText = subInfo.taskText.slice(0, 500);
           const update = buildUserMessageUpdate(`ag:${state.conversationId}:subagent:0`, subInfo.taskText);
           if (update) {
             enqueue(state, pending, update);
@@ -405,10 +437,12 @@ export function syncTranscriptSteps(state, config, payload, pending, { maxStepEx
       }
 
       if (typeof step.content === 'string' && step.content.trim()) {
+        const reply = step.content.trim();
+        state.lastTurnAgentText = reply.slice(0, 600);
         enqueue(
           state,
           pending,
-          buildAgentMessageUpdate(`ag:${state.conversationId}:msg:${idx}`, step.content.trim()),
+          buildAgentMessageUpdate(`ag:${state.conversationId}:msg:${idx}`, reply),
         );
       }
 
@@ -417,12 +451,12 @@ export function syncTranscriptSteps(state, config, payload, pending, { maxStepEx
           const expectedResultStep = idx + 1 + tcOffset;
           const recorded = state.recordedToolCalls[String(expectedResultStep)];
           if (recorded) {
-            // Already recorded (or omitted) via PostToolUse; remember mapping if output wasn't ready yet.
             if (!recorded.omitted && recorded.toolCallId) {
               transcriptToolQueue.push({
                 stepIdx: expectedResultStep,
                 toolCallId: recorded.toolCallId,
                 name: tc.name,
+                args: tc.args,
                 alreadyStarted: true,
               });
             }
@@ -453,6 +487,10 @@ export function syncTranscriptSteps(state, config, payload, pending, { maxStepEx
             }
           }
 
+          if (EDIT_TOOL_NAMES.has(tc.name)) {
+            trackTouchedFile(state, tc.args, workspaceRoot);
+          }
+
           const toolCallId = `ag:${state.conversationId}:tool:${expectedResultStep}`;
           enqueue(
             state,
@@ -473,6 +511,7 @@ export function syncTranscriptSteps(state, config, payload, pending, { maxStepEx
             stepIdx: expectedResultStep,
             toolCallId,
             name: tc.name,
+            args: tc.args,
             alreadyStarted: false,
           });
         });
@@ -490,10 +529,17 @@ export function syncTranscriptSteps(state, config, payload, pending, { maxStepEx
       }
       const queued = transcriptToolQueue.find((q) => q.stepIdx === idx);
       const toolCallId = recorded?.toolCallId || queued?.toolCallId;
+      const toolName = recorded?.name || queued?.name || 'Tool';
 
       if (toolCallId && (!recorded || !recorded.hasOutput)) {
         ensureActiveTurn(state, pending);
         const outputText = config.recordToolOutput ? cleanToolResultContent(step.content || '') : '';
+        const diffContent = (config.recordDiffs !== false && queued?.args)
+          ? buildToolDiffContent(toolName, queued.args, workspaceRoot)
+          : [];
+        const mediaBlocks = config.recordToolMedia !== false
+          ? extractStepMediaBlocks(step, { allowImages: config.recordImages !== false, allowFiles: config.recordFiles !== false })
+          : [];
         enqueue(
           state,
           pending,
@@ -501,11 +547,13 @@ export function syncTranscriptSteps(state, config, payload, pending, { maxStepEx
             toolCallId,
             outputText,
             errorText: step.error || null,
+            diffContent,
+            mediaBlocks,
           }),
         );
         state.recordedToolCalls[String(idx)] = {
           toolCallId,
-          name: recorded?.name || queued?.name || 'Tool',
+          name: toolName,
           hasOutput: true,
         };
       }
@@ -525,7 +573,6 @@ export function syncTranscriptSteps(state, config, payload, pending, { maxStepEx
       continue;
     }
 
-    // SYSTEM_MESSAGE or other internal steps advance cursor without polluting Delta transcript.
     state.lastTranscriptStep = idx;
   }
 
@@ -533,7 +580,7 @@ export function syncTranscriptSteps(state, config, payload, pending, { maxStepEx
 }
 
 /**
- * Core hook dispatcher. Exported so unit and integration tests can call it directly.
+ * Core hook dispatcher. Exported so unit, integration, and MCP commands can call it directly.
  */
 export function handleHookEvent(payload, { env = process.env, fallbackEventName, deltaBinOverride } = {}) {
   if (!payload || typeof payload !== 'object') {
@@ -561,7 +608,6 @@ export function handleHookEvent(payload, { env = process.env, fallbackEventName,
     return { status: 'skipped', reason: 'globally paused' };
   }
 
-  // Fast exit on subsequent model invocations inside the same turn.
   if (eventName === 'PreInvocation' && typeof payload.invocationNum === 'number' && payload.invocationNum > 0) {
     return { status: 'noop', reason: 'subsequent invocation in active turn' };
   }
@@ -592,7 +638,6 @@ export function handleHookEvent(payload, { env = process.env, fallbackEventName,
 
   maybeAttachWorktrees(deltaBin, state, config, payload, dataDir);
 
-  // Snapshot progress cursors before building records so failed appends can retry cleanly.
   const rollback = structuredClone({
     nextSequence: state.nextSequence,
     activeTurnSequence: state.activeTurnSequence,
@@ -607,12 +652,12 @@ export function handleHookEvent(payload, { env = process.env, fallbackEventName,
   });
 
   const pending = [];
+  let closedTurnSequence = null;
 
   if (eventName === 'SessionStart') {
     syncAntigravityTitle(state, payload, pending, env);
     syncTranscriptSteps(state, config, payload, pending);
   } else if (eventName === 'PreInvocation') {
-    // Always sync transcript first: Antigravity writes USER_INPUT (including uploaded images) before PreInvocation.
     const { recordedUserInputs } = syncTranscriptSteps(state, config, payload, pending);
     syncAntigravityTitle(state, payload, pending, env);
 
@@ -627,6 +672,7 @@ export function handleHookEvent(payload, { env = process.env, fallbackEventName,
       if (!isDuplicate) {
         closeActiveTurn(state, pending);
         ensureActiveTurn(state, pending);
+        state.lastTurnUserText = userText;
         setFallbackTitleIfUnset(state, pending, userText, 'prompt');
         const turnId = state.activeTurnSequence || state.nextSequence;
         const update = buildUserMessageUpdate(`ag:${conversationId}:user:turn:${turnId}`, userText);
@@ -645,7 +691,6 @@ export function handleHookEvent(payload, { env = process.env, fallbackEventName,
     }
     const stepIdx = typeof payload.stepIdx === 'number' ? payload.stepIdx : null;
     if (stepIdx !== null) {
-      // Flush planner thinking / assistant prose written prior to this tool step.
       syncTranscriptSteps(state, config, payload, pending, { maxStepExclusive: stepIdx });
     }
     ensureActiveTurn(state, pending);
@@ -683,7 +728,10 @@ export function handleHookEvent(payload, { env = process.env, fallbackEventName,
       const toolCallId = existing?.toolCallId || tc.id ||
         (stepIdx !== null ? `ag:${conversationId}:tool:${stepIdx}` : `ag:${conversationId}:tool:${state.nextSequence}`);
 
-      // Only emit the initial in_progress tool_call_update if PLANNER_RESPONSE didn't already emit it.
+      if (EDIT_TOOL_NAMES.has(toolName)) {
+        trackTouchedFile(state, tc.args, workspaceRoot);
+      }
+
       if (!existing) {
         enqueue(
           state,
@@ -698,14 +746,29 @@ export function handleHookEvent(payload, { env = process.env, fallbackEventName,
       }
 
       let outputText = '';
+      let mediaBlocks = [];
       let hasOutput = Boolean(payload.error);
-      if (!payload.error && config.recordToolOutput && stepIdx !== null && state.transcriptPath) {
+      if (!payload.error && stepIdx !== null && state.transcriptPath) {
         const stepRow = readTranscriptStepByIndex(state.transcriptPath, stepIdx);
-        if (stepRow && typeof stepRow.content === 'string') {
-          outputText = cleanToolResultContent(stepRow.content);
-          hasOutput = true;
+        if (stepRow) {
+          if (config.recordToolOutput && typeof stepRow.content === 'string') {
+            outputText = cleanToolResultContent(stepRow.content);
+            hasOutput = true;
+          }
+          if (config.recordToolMedia !== false) {
+            mediaBlocks = extractStepMediaBlocks(stepRow, {
+              allowImages: config.recordImages !== false,
+              allowFiles: config.recordFiles !== false,
+            });
+            if (mediaBlocks.length > 0) hasOutput = true;
+          }
         }
       }
+
+      const diffContent = (!payload.error && config.recordDiffs !== false)
+        ? buildToolDiffContent(toolName, tc.args, workspaceRoot)
+        : [];
+      if (diffContent.length > 0) hasOutput = true;
 
       enqueue(
         state,
@@ -714,6 +777,8 @@ export function handleHookEvent(payload, { env = process.env, fallbackEventName,
           toolCallId,
           outputText,
           errorText: payload.error || null,
+          diffContent,
+          mediaBlocks,
         }),
       );
 
@@ -731,9 +796,8 @@ export function handleHookEvent(payload, { env = process.env, fallbackEventName,
   } else if (eventName === 'Stop') {
     syncTranscriptSteps(state, config, payload, pending);
     syncAntigravityTitle(state, payload, pending, env);
-    closeActiveTurn(state, pending, payload.terminationReason, payload.error);
+    closedTurnSequence = closeActiveTurn(state, pending, payload.terminationReason, payload.error);
   } else {
-    // Unknown event: still sync any available transcript delta safely.
     syncTranscriptSteps(state, config, payload, pending);
     syncAntigravityTitle(state, payload, pending, env);
   }
@@ -741,7 +805,33 @@ export function handleHookEvent(payload, { env = process.env, fallbackEventName,
   const flushed = flushPending(deltaBin, state, config, pending, dataDir);
   if (!flushed.ok && flushed.acceptedCount === 0) {
     Object.assign(state, rollback);
+  } else if (
+    flushed.ok &&
+    eventName === 'Stop' &&
+    config.recordSummaries !== false &&
+    closedTurnSequence !== null &&
+    state.lastVersion
+  ) {
+    // Emit a lightweight turn & thread search summary using the authoritative receipt version.
+    const seq = state.nextSequence;
+    const summaryRecord = buildSummaryEnvelope(seq, closedTurnSequence, {
+      title: state.title,
+      userText: state.lastTurnUserText,
+      agentText: state.lastTurnAgentText,
+      touchedFiles: state.touchedFiles,
+      sourceVersion: state.lastVersion,
+    });
+    if (summaryRecord) {
+      state.nextSequence += 1;
+      const sumRes = flushPending(deltaBin, state, config, [summaryRecord], dataDir);
+      if (!sumRes.ok && sumRes.acceptedCount === 0) {
+        // Non-fatal: revert sequence if Delta build doesn't accept summaries.
+        state.nextSequence = seq;
+        state.lastError = null;
+      }
+    }
   }
+
   saveSessionState(dataDir, state);
 
   return {
@@ -777,7 +867,6 @@ function main() {
       // Ignore secondary logging failure.
     }
   } finally {
-    // Always fail open with valid empty JSON so Antigravity is never blocked.
     process.stdout.write('{}\n');
   }
 }

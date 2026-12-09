@@ -8,15 +8,20 @@ import { fileURLToPath } from 'node:url';
 
 import { findDeltaBinary } from '../scripts/delta-cli.mjs';
 import { runManageCommand } from '../scripts/manage.mjs';
+import { handleJsonRpcMessage, TOOLS } from '../scripts/mcp-server.mjs';
 import { handleHookEvent } from '../scripts/record.mjs';
 import { loadSessionState } from '../scripts/state.mjs';
 import {
   buildPlanUpdate,
+  buildSummaryEnvelope,
+  buildToolDiffContent,
   cleanToolResultContent,
   deriveThreadTitle,
   detectSubagentFromSteps,
+  extractUploadedAttachmentPaths,
   extractUploadedImagePaths,
   extractUserRequest,
+  loadFileContentBlock,
   loadImageContentBlock,
   normalizeToolArgs,
   parseAnnotationTitle,
@@ -171,12 +176,32 @@ if (args[0] === 'thread' && args[1] === 'append') {
   process.exit(0);
 }
 if (args[0] === 'thread' && args[1] === 'share') {
-  const tid = args[2];
+  if (flag('--visibility') !== 'organization') {
+    console.error("error: required '--visibility organization'");
+    process.exit(2);
+  }
+  const tid = args[args.length - 1];
   const thread = store.threads[tid];
   if (!thread) process.exit(1);
   thread.url = 'https://delta.dev/join/share_' + tid;
   save();
   console.log(JSON.stringify({ operation: 'shared', thread_id: tid, share_id: 'share_' + tid, url: thread.url }));
+  process.exit(0);
+}
+if (args[0] === 'thread' && args[1] === 'list') {
+  console.log(JSON.stringify(Object.values(store.threads).map((t) => ({ id: t.id, name: t.title }))));
+  process.exit(0);
+}
+if (args[0] === 'worktree' && args[1] === 'list') {
+  console.log(JSON.stringify({ worktrees: store.worktrees }));
+  process.exit(0);
+}
+if (args[0] === 'note' && args[1] === 'kinds') {
+  console.log(JSON.stringify({ kinds: ['todo', 'review'] }));
+  process.exit(0);
+}
+if (args[0] === 'org' && args[1] === 'current') {
+  console.log(JSON.stringify({ id: 'org_mock', name: 'Test Org' }));
   process.exit(0);
 }
 if (args[0] === 'worktree' && args[1] === 'create') {
@@ -297,7 +322,7 @@ test('uploaded images are extracted, encoded inline, and never duplicate previou
 
     const thread = mock.readStore().threads.thread_1;
     assert.equal(thread.title, 'Real Antigravity Title');
-    const userMsgs = thread.records.filter((r) => r.update.sessionUpdate === 'user_message');
+    const userMsgs = thread.records.filter((r) => r.update?.sessionUpdate === 'user_message');
     assert.equal(userMsgs.length, 2, 'Should record text turn + image turn without duplicating text');
     assert.equal(userMsgs[0].update.content[0].text, 'Check thread title');
     assert.equal(userMsgs[1].update.content[0].type, 'image');
@@ -496,21 +521,26 @@ test('full lifecycle hooks record incrementally without duplicates and handle se
     const store = mock.readStore();
     const thread = store.threads.thread_1;
     assert.equal(thread.title, 'Build a Delta plugin');
-    const types = thread.records.map((r) => r.update.sessionUpdate);
+    const updateRecords = thread.records.filter((r) => r.update);
+    const types = updateRecords.map((r) => r.update.sessionUpdate);
     // Verify no duplicate user_message or duplicate tool_call IDs!
     assert.equal(types.filter((t) => t === 'user_message').length, 1);
     assert.equal(types.filter((t) => t === 'agent_message').length, 1);
     assert.equal(types.filter((t) => t === 'agent_thought').length, 2);
     const toolIds = new Set(
-      thread.records
+      updateRecords
         .filter((r) => r.update.sessionUpdate === 'tool_call_update')
         .map((r) => r.update.toolCallId),
     );
     assert.equal(toolIds.size, 1, 'Start and completion updates must share a single toolCallId');
     assert.equal(types[0], 'state_update');
-    assert.equal(thread.records[0].update.state, 'running');
+    assert.equal(updateRecords[0].update.state, 'running');
     assert.equal(types[types.length - 1], 'state_update');
-    assert.equal(thread.records[thread.records.length - 1].update.state, 'idle');
+    assert.equal(updateRecords[updateRecords.length - 1].update.state, 'idle');
+    // Verify Stop also emitted a turn/thread search summary record!
+    const summaryRecords = thread.records.filter((r) => r.summary);
+    assert.equal(summaryRecords.length, 1);
+    assert.equal(summaryRecords[0].summary.sourceVersion, 'mock.1');
 
     // Verify strictly monotonic sequences starting at 1
     thread.records.forEach((rec, i) => {
@@ -598,6 +628,141 @@ test('readTranscriptSteps handles incremental cursor reads cleanly', () => {
     const res2 = readTranscriptSteps(p, 0);
     assert.equal(res2.steps.length, 1);
     assert.equal(res2.steps[0].step_index, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('loadFileContentBlock supports CSV, PDF, XLSX, audio, and oversized resource_link', () => {
+  const tmp = makeTempDir('delta-files-');
+  try {
+    const csv = path.join(tmp, 'metrics.csv');
+    fs.writeFileSync(csv, 'col1,col2\n1,2\n', 'utf8');
+    const csvBlock = loadFileContentBlock(csv);
+    assert.equal(csvBlock.type, 'resource');
+    assert.equal(csvBlock.resource.mimeType, 'text/csv');
+    assert.equal(csvBlock.resource.text, 'col1,col2\n1,2\n');
+
+    const pdf = path.join(tmp, 'spec.pdf');
+    fs.writeFileSync(pdf, Buffer.from('%PDF-1.4\n%%EOF'));
+    const pdfBlock = loadFileContentBlock(pdf);
+    assert.equal(pdfBlock.type, 'resource');
+    assert.equal(pdfBlock.resource.mimeType, 'application/pdf');
+    assert.equal(Buffer.from(pdfBlock.resource.blob, 'base64').toString('utf8'), '%PDF-1.4\n%%EOF');
+
+    const xlsx = path.join(tmp, 'budget.xlsx');
+    fs.writeFileSync(xlsx, Buffer.from('PK\x03\x04sheet'));
+    const xlsxBlock = loadFileContentBlock(xlsx);
+    assert.equal(xlsxBlock.type, 'resource');
+    assert.equal(xlsxBlock.resource.mimeType, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+
+    const mp3 = path.join(tmp, 'clip.mp3');
+    fs.writeFileSync(mp3, Buffer.from('ID3fake'));
+    const mp3Block = loadFileContentBlock(mp3);
+    assert.equal(mp3Block.type, 'audio');
+    assert.equal(mp3Block.mimeType, 'audio/mpeg');
+
+    // Oversized binary falls back to resource_link
+    const bigLink = loadFileContentBlock(pdf, { maxBlobBytes: 4 });
+    assert.equal(bigLink.type, 'resource_link');
+    assert.equal(bigLink.name, 'spec.pdf');
+
+    // General file upload extraction
+    const meta = `<ADDITIONAL_METADATA>\nThe user has uploaded 2 file(s):\n- ${csv}\n- ${pdf}\n</ADDITIONAL_METADATA>`;
+    assert.deepEqual(extractUploadedAttachmentPaths(meta), [csv, pdf]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('buildToolDiffContent synthesizes git_patch diffs and buildSummaryEnvelope formats search metadata', () => {
+  const diff = buildToolDiffContent(
+    'edit_file',
+    { Path: 'E:\\workspace\\DeltaPlug\\src\\app.js', Target: 'const x = 1;', Replacement: 'const x = 2;' },
+    'E:\\workspace\\DeltaPlug',
+  );
+  assert.equal(diff.length, 1);
+  assert.equal(diff[0].type, 'diff');
+  assert.equal(diff[0].patch.format, 'git_patch');
+  assert.match(diff[0].patch.text, /-const x = 1;/);
+  assert.match(diff[0].patch.text, /\+const x = 2;/);
+
+  const summary = buildSummaryEnvelope(8, 1, {
+    title: 'Fix Delta Diff Recording',
+    userText: 'Add inline diff support',
+    agentText: 'Implemented git_patch generation',
+    touchedFiles: ['scripts/transcript.mjs'],
+    sourceVersion: 'actor.10',
+  });
+  assert.equal(summary.schemaVersion, 1);
+  assert.equal(summary.turnSequence, 1);
+  assert.equal(summary.summary.threadSummary.generatedTitle, 'Fix Delta Diff Recording');
+  assert.ok(summary.summary.threadSummary.keywords.includes('transcript.mjs'));
+});
+
+test('MCP stdio server handles JSON-RPC initialize, tools/list, tools/call, and both framing modes', () => {
+  const tmp = makeTempDir('delta-mcp-');
+  try {
+    const dataDir = path.join(tmp, 'data');
+    const mock = createMockDeltaCli(tmp);
+    const env = { ...process.env, DELTA_RECORDER_DATA_DIR: dataDir, DELTA_BIN: mock.bin };
+
+    // 1. Direct JSON-RPC handler checks
+    const init = handleJsonRpcMessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } }, env);
+    assert.equal(init.result.protocolVersion, '2025-03-26');
+    assert.equal(init.result.serverInfo.name, 'delta-recorder');
+
+    assert.equal(handleJsonRpcMessage({ jsonrpc: '2.0', method: 'notifications/initialized' }, env), null);
+
+    const list = handleJsonRpcMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, env);
+    assert.equal(list.result.tools.length, TOOLS.length);
+    assert.ok(list.result.tools.some((t) => t.name === 'delta_attach_file'));
+    assert.ok(list.result.tools.some((t) => t.name === 'delta_worktree'));
+    assert.ok(list.result.tools.some((t) => t.name === 'delta_note'));
+    assert.ok(list.result.tools.some((t) => t.name === 'delta_blame'));
+
+    // Call delta_account org_current & delta_note kinds & delta_attach_file
+    const orgRes = handleJsonRpcMessage({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'delta_account', arguments: { action: 'org_current' } } }, env);
+    assert.equal(orgRes.result.isError, false);
+    assert.equal(JSON.parse(orgRes.result.content[0].text).data.id, 'org_mock');
+
+    const noteRes = handleJsonRpcMessage({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'delta_note', arguments: { action: 'kinds' } } }, env);
+    assert.equal(noteRes.result.isError, false);
+    assert.deepEqual(JSON.parse(noteRes.result.content[0].text).data.kinds, ['todo', 'review']);
+
+    // Attach a CSV file via MCP delta_attach_file
+    const csvPath = path.join(tmp, 'report.csv');
+    fs.writeFileSync(csvPath, 'a,b\n1,2\n', 'utf8');
+    const attRes = handleJsonRpcMessage({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'delta_attach_file', arguments: { conversationId: 'conv-mcp-1', filePath: csvPath, caption: 'CSV report', renameTitle: 'MCP Attached Report' } },
+    }, env);
+    assert.equal(attRes.result.isError, false);
+    const attParsed = JSON.parse(attRes.result.content[0].text);
+    assert.equal(attParsed.ok, true);
+    assert.deepEqual(attParsed.attachedTypes, ['resource']);
+
+    // 2. Real subprocess stdio transport test (newline-delimited JSON)
+    const ndjsonIn = [
+      JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'initialize', params: { protocolVersion: '2024-11-05' } }),
+      JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+      JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/list' }),
+      JSON.stringify({ jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'delta_status', arguments: {} } }),
+    ].join('\n') + '\n';
+
+    const stdout = execFileSync(process.execPath, [path.join(PLUGIN_ROOT, 'scripts', 'mcp-server.mjs')], {
+      input: ndjsonIn,
+      encoding: 'utf8',
+      env,
+    });
+    const responses = stdout.trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(responses.length, 3);
+    assert.equal(responses[0].id, 10);
+    assert.equal(responses[1].id, 11);
+    assert.equal(responses[2].id, 12);
+    assert.equal(JSON.parse(responses[2].result.content[0].text).ok, true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
